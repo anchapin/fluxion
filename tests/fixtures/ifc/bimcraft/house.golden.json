@@ -1,0 +1,233 @@
+{
+  "fixture": "house.ifc",
+  "description": "Built-in BIMCraft sample house, unmodified.",
+  "provenance": {
+    "author_tool": "BIMCraft bimcraft-cli 0.12.0 (release binary, SHA256SUMS-verified)",
+    "source_pin": "IPedrax/BIMCraft commit f902289cc037272254b51b834d9f81f97192520b (2026-11-26)",
+    "validation": "IFC4 export passes IfcOpenShell 0.9.0 validation with zero errors (Phase 0 of issue #4875)",
+    "project_length_unit": "millimetre (IFCSIUNIT MILLI METRE)"
+  },
+  "ground_truth": {
+    "_about": "Correct values for this building, verified in Phase 0 of issue #4875 against the BIMCraft model itself (script-defined ground truth, areas cross-checked in the IFC Qto_SpaceBaseQuantities).",
+    "schema": "IFC4",
+    "buildings": 1,
+    "storeys": [
+      "Level 1",
+      "Level 2"
+    ],
+    "walls": 7,
+    "slabs": 1,
+    "roofs": 1,
+    "spaces": 4,
+    "doors": 4,
+    "windows": 5,
+    "spaces_detail": [
+      {
+        "number": "1",
+        "long_name": "Living",
+        "gross_area_m2": 24.0,
+        "net_area_m2": 22.04
+      },
+      {
+        "number": "2",
+        "long_name": "Kitchen",
+        "gross_area_m2": 18.0,
+        "net_area_m2": 16.24
+      },
+      {
+        "number": "3",
+        "long_name": "Bedroom",
+        "gross_area_m2": 14.0,
+        "net_area_m2": 12.54
+      },
+      {
+        "number": "4",
+        "long_name": "Study",
+        "gross_area_m2": 14.0,
+        "net_area_m2": 12.54
+      }
+    ],
+    "total_gross_area_m2": 70.0,
+    "total_net_area_m2": 63.36,
+    "exterior_wall_layer_set": [
+      {
+        "material": "Brick",
+        "thickness_mm": 100.0
+      },
+      {
+        "material": "Insulation",
+        "thickness_mm": 50.0
+      },
+      {
+        "material": "Concrete block",
+        "thickness_mm": 140.0
+      },
+      {
+        "material": "Plaster",
+        "thickness_mm": 10.0
+      }
+    ],
+    "walls_with_material_association": 4,
+    "notes": "All 4 spaces are on Level 1. The 4 exterior walls share the layer set above via IfcMaterialLayerSetUsage. The 3 interior walls (Interior - 100mm), the slab and the roof carry no layer-set material association in the file."
+  },
+  "current_importer_output": {
+    "_about": "PINNED CURRENT BEHAVIOUR of fluxion::interop::ifc::import_ifc, recorded in Phase 0 of issue #4875 (2026-11-28). This layer is a regression pin, NOT a spec: every value that disagrees with ground_truth is annotated with the issue tracking its fix. When a fix lands, update this layer in the same PR; the golden diff is the visible record of the behaviour change.",
+    "metadata_description": "Imported from IFC4 STEP file. 7 wall(s), 1 slab(s), 1 roof(s), 4 space(s).",
+    "zones": [
+      {
+        "name": "1",
+        "floor_area_m2": 24.0,
+        "height_m": 2.7,
+        "volume_m3": 64.8
+      },
+      {
+        "name": "2",
+        "floor_area_m2": 24.0,
+        "height_m": 2.7,
+        "volume_m3": 64.8
+      },
+      {
+        "name": "3",
+        "floor_area_m2": 24.0,
+        "height_m": 2.7,
+        "volume_m3": 64.8
+      },
+      {
+        "name": "4",
+        "floor_area_m2": 24.0,
+        "height_m": 2.7,
+        "volume_m3": 64.8
+      }
+    ],
+    "zone_names_known_wrong": "#4880: zone names are IfcSpace.Name (the room numbers). The human names (Living, Kitchen, Bedroom, Study) sit in IfcSpace.LongName, which the parser does not read.",
+    "zone_areas_known_wrong": "#4877: every zone area is the hardcoded DEFAULT_ZONE_FLOOR_AREA_M2 = 24.0 fallback in the mapper; the mapper reads neither Qto_SpaceBaseQuantities nor footprint geometry. Ground truth total is 70.0 m2 gross, not 96.0.",
+    "total_floor_area_m2": 96.0,
+    "total_volume_m3": 259.2,
+    "number_of_floors": 4,
+    "number_of_floors_known_wrong": "#4877: number_of_floors is set to the zone count. Ground truth is 2 storeys, and zones carry no storey assignment.",
+    "surfaces_len": 0,
+    "wall_construction": {
+      "name": "Wall-4Layer",
+      "layers": [
+        {
+          "name": "Brick",
+          "conductivity": 0.5,
+          "density": 1000.0,
+          "specific_heat": 900.0,
+          "thickness": 100.0,
+          "emissivity": 0.9,
+          "absorptance": 0.7
+        },
+        {
+          "name": "Insulation",
+          "conductivity": 0.04,
+          "density": 30.0,
+          "specific_heat": 840.0,
+          "thickness": 50.0,
+          "emissivity": 0.9,
+          "absorptance": 0.7
+        },
+        {
+          "name": "Concrete block",
+          "conductivity": 1.4,
+          "density": 2300.0,
+          "specific_heat": 880.0,
+          "thickness": 140.0,
+          "emissivity": 0.9,
+          "absorptance": 0.7
+        },
+        {
+          "name": "Plaster",
+          "conductivity": 0.21,
+          "density": 950.0,
+          "specific_heat": 840.0,
+          "thickness": 10.0,
+          "emissivity": 0.9,
+          "absorptance": 0.7
+        }
+      ],
+      "layers_known_wrong": "#4876: layer thicknesses are the raw file values (millimetres) treated as metres; correct thicknesses are 0.1 / 0.05 / 0.14 / 0.01 m. Names and order are exact. Thermal properties are name-based heuristics from the mapper, pinned here as current behaviour.",
+      "window": null
+    },
+    "roof_construction": {
+      "name": "Default Wall",
+      "layers": [
+        {
+          "name": "Plasterboard",
+          "conductivity": 0.16,
+          "density": 950.0,
+          "specific_heat": 840.0,
+          "thickness": 0.012,
+          "emissivity": 0.9,
+          "absorptance": 0.7
+        },
+        {
+          "name": "Fiberglass",
+          "conductivity": 0.04,
+          "density": 12.0,
+          "specific_heat": 840.0,
+          "thickness": 0.066,
+          "emissivity": 0.9,
+          "absorptance": 0.7
+        },
+        {
+          "name": "Wood siding",
+          "conductivity": 0.14,
+          "density": 500.0,
+          "specific_heat": 1300.0,
+          "thickness": 0.009,
+          "emissivity": 0.9,
+          "absorptance": 0.7
+        }
+      ],
+      "window": {
+        "window_area": 12.0,
+        "window_u_value": 1.5,
+        "window_shgc": 0.3
+      },
+      "known_wrong": "#4879: the file gives the roof no layer-set association, and the mapper silently substitutes SurfaceConstruction::default() (a wall assembly) instead of reporting absence. #4878: the default window spec claims glazing on the roof while the actual windows are absent from the schema."
+    },
+    "floor_construction": {
+      "name": "Default Wall",
+      "layers": [
+        {
+          "name": "Plasterboard",
+          "conductivity": 0.16,
+          "density": 950.0,
+          "specific_heat": 840.0,
+          "thickness": 0.012,
+          "emissivity": 0.9,
+          "absorptance": 0.7
+        },
+        {
+          "name": "Fiberglass",
+          "conductivity": 0.04,
+          "density": 12.0,
+          "specific_heat": 840.0,
+          "thickness": 0.066,
+          "emissivity": 0.9,
+          "absorptance": 0.7
+        },
+        {
+          "name": "Wood siding",
+          "conductivity": 0.14,
+          "density": 500.0,
+          "specific_heat": 1300.0,
+          "thickness": 0.009,
+          "emissivity": 0.9,
+          "absorptance": 0.7
+        }
+      ],
+      "window": {
+        "window_area": 12.0,
+        "window_u_value": 1.5,
+        "window_shgc": 0.3
+      },
+      "known_wrong": "#4879: same silent default substitution as the roof; the slab carries no layer-set association in the file. #4878: default window spec, see roof note."
+    },
+    "interzone_construction": null,
+    "interzone_known_wrong": "#4879: the mapper builds one shared wall construction from the first associated wall, so the 3 interior walls (Interior - 100mm, no material association) are indistinguishable from the exterior construction and interzone is null.",
+    "openings_in_schema": 0,
+    "openings_known_wrong": "#4878: the parser counts 5 windows and 4 doors exactly, but no opening records reach SimulationSchemaV1."
+  }
+}
