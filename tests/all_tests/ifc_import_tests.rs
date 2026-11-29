@@ -515,3 +515,287 @@ END-ISO-10303-21;
     assert_eq!(model.windows[0].name, "Window-1");
     assert_eq!(model.doors[0].name, "Door-1");
 }
+
+// ---------------------------------------------------------------------------
+// BIMCraft external-author corpus (issue #4875, Phase 1)
+//
+// Fixtures live in tests/fixtures/ifc/bimcraft/ with a golden JSON per
+// fixture holding two layers: `ground_truth` (the correct values for
+// the building, verified in Phase 0) and `current_importer_output`
+// (what import_ifc produces today, pinned as a regression record).
+// The pinned layer is NOT a spec: every known-wrong value in it is
+// annotated in the golden JSON with the issue tracking its fix
+// (#4876 thicknesses, #4877 areas and floors, #4878 openings,
+// #4879 constructions, #4880 names). When a fix lands, the mapper
+// tests below fail and the golden layer is updated in the same PR.
+// ---------------------------------------------------------------------------
+
+fn bimcraft_dir() -> PathBuf {
+    fixtures_dir().join("bimcraft")
+}
+
+fn bimcraft_golden(stem: &str) -> serde_json::Value {
+    let path = bimcraft_dir().join(format!("{stem}.golden.json"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read golden record {}: {e}", path.display()));
+    serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("parse golden record {}: {e}", path.display()))
+}
+
+fn golden_f64(v: &serde_json::Value, key: &str) -> f64 {
+    v[key]
+        .as_f64()
+        .unwrap_or_else(|| panic!("golden key {key} must be a number, got {}", v[key]))
+}
+
+fn golden_usize(v: &serde_json::Value, key: &str) -> usize {
+    v[key]
+        .as_u64()
+        .unwrap_or_else(|| panic!("golden key {key} must be an unsigned int, got {}", v[key]))
+        as usize
+}
+
+fn assert_close(actual: f64, expected: f64, what: &str) {
+    assert!(
+        (actual - expected).abs() < 1e-6,
+        "{what}: expected {expected}, got {actual}"
+    );
+}
+
+/// Parser-level check: typed counts and the material layer set in the
+/// parsed model must equal the golden `ground_truth` layer.
+fn bimcraft_parser_matches_ground_truth(stem: &str) {
+    let golden = bimcraft_golden(stem);
+    let gt = &golden["ground_truth"];
+    let path = bimcraft_dir().join(format!("{stem}.ifc"));
+    let model = IfcParser::from_path(&path).unwrap_or_else(|e| panic!("parses {}.ifc: {e}", stem));
+
+    assert_eq!(
+        model.schema.as_deref(),
+        Some(gt["schema"].as_str().unwrap())
+    );
+    assert_eq!(model.buildings.len(), golden_usize(gt, "buildings"));
+    let storey_names: Vec<&str> = model.storeys.iter().map(|s| s.name.as_str()).collect();
+    let gt_storeys: Vec<&str> = gt["storeys"]
+        .as_array()
+        .expect("golden storeys")
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    assert_eq!(storey_names, gt_storeys, "storey names for {stem}");
+    assert_eq!(model.walls.len(), golden_usize(gt, "walls"));
+    assert_eq!(model.slabs.len(), golden_usize(gt, "slabs"));
+    assert_eq!(model.roofs.len(), golden_usize(gt, "roofs"));
+    assert_eq!(model.spaces.len(), golden_usize(gt, "spaces"));
+    assert_eq!(model.windows.len(), golden_usize(gt, "windows"));
+    assert_eq!(model.doors.len(), golden_usize(gt, "doors"));
+
+    // Space numbers come out in file order and match the golden detail.
+    let gt_spaces = gt["spaces_detail"]
+        .as_array()
+        .expect("golden spaces_detail");
+    assert_eq!(model.spaces.len(), gt_spaces.len());
+    for (space, gt_space) in model.spaces.iter().zip(gt_spaces.iter()) {
+        assert_eq!(space.name, gt_space["number"].as_str().unwrap());
+    }
+
+    // The exterior layer set: names and order exact, and the parser
+    // returns the raw file values. The file unit is millimetre, so
+    // the raw values equal the golden thickness_mm numbers; the
+    // mapper treating them as metres is the #4876 pin, asserted in
+    // the mapper tests below, not here.
+    let gt_layers = gt["exterior_wall_layer_set"]
+        .as_array()
+        .expect("golden exterior_wall_layer_set");
+    assert_eq!(model.material_layers.len(), gt_layers.len());
+    for (layer, gt_layer) in model.material_layers.iter().zip(gt_layers.iter()) {
+        let material_name = model
+            .materials
+            .get(&layer.material_id)
+            .unwrap_or_else(|| panic!("material id {} resolved", layer.material_id));
+        assert_eq!(material_name, gt_layer["material"].as_str().unwrap());
+        assert_close(
+            layer.thickness,
+            golden_f64(gt_layer, "thickness_mm"),
+            "parser layer thickness (raw file units)",
+        );
+    }
+
+    // Only the exterior walls carry a material association.
+    let covered_walls = model
+        .walls
+        .iter()
+        .filter(|w| {
+            model
+                .material_associations
+                .iter()
+                .any(|a| a.related_object_ids.contains(&w.id))
+        })
+        .count();
+    assert_eq!(
+        covered_walls,
+        golden_usize(gt, "walls_with_material_association")
+    );
+}
+
+/// Mapper-level check: the imported schema must equal the golden
+/// `current_importer_output` pin, known-wrong values included. This
+/// is a regression pin, not a correctness assertion; see the corpus
+/// README and the annotations in the golden JSON.
+fn bimcraft_mapper_matches_pinned_output(stem: &str) {
+    let golden = bimcraft_golden(stem);
+    let pin = &golden["current_importer_output"];
+    let path = bimcraft_dir().join(format!("{stem}.ifc"));
+    let schema = import_ifc(&path).unwrap_or_else(|e| panic!("imports {}.ifc: {e}", stem));
+
+    assert_eq!(
+        schema.metadata.description,
+        pin["metadata_description"].as_str().unwrap()
+    );
+
+    let gt_zones = pin["zones"].as_array().expect("golden pin zones");
+    assert_eq!(schema.geometry.zones.len(), gt_zones.len());
+    for (zone, gt_zone) in schema.geometry.zones.iter().zip(gt_zones.iter()) {
+        assert_eq!(zone.name, gt_zone["name"].as_str().unwrap());
+        assert_close(
+            zone.floor_area,
+            golden_f64(gt_zone, "floor_area_m2"),
+            "zone area pin",
+        );
+        assert_close(
+            zone.height,
+            golden_f64(gt_zone, "height_m"),
+            "zone height pin",
+        );
+        assert_close(
+            zone.volume,
+            golden_f64(gt_zone, "volume_m3"),
+            "zone volume pin",
+        );
+    }
+    assert_close(
+        schema.geometry.total_floor_area,
+        golden_f64(pin, "total_floor_area_m2"),
+        "total floor area pin",
+    );
+    assert_close(
+        schema.geometry.total_volume,
+        golden_f64(pin, "total_volume_m3"),
+        "total volume pin",
+    );
+    assert_eq!(
+        schema.geometry.number_of_floors,
+        golden_usize(pin, "number_of_floors")
+    );
+    assert_eq!(
+        schema.geometry.surfaces.len(),
+        golden_usize(pin, "surfaces_len")
+    );
+
+    // Wall construction pin (layer thicknesses are the #4876 pin:
+    // raw millimetre values treated as metres).
+    let wall = &schema.constructions.wall;
+    let gt_wall = &pin["wall_construction"];
+    assert_eq!(wall.name, gt_wall["name"].as_str().unwrap());
+    let gt_wall_layers = gt_wall["layers"].as_array().expect("golden wall layers");
+    assert_eq!(wall.layers.len(), gt_wall_layers.len());
+    for (layer, gt_layer) in wall.layers.iter().zip(gt_wall_layers.iter()) {
+        assert_eq!(layer.name, gt_layer["name"].as_str().unwrap());
+        assert_close(
+            layer.thickness,
+            golden_f64(gt_layer, "thickness"),
+            "wall layer thickness pin",
+        );
+    }
+    assert!(
+        wall.window.is_none(),
+        "wall construction window pin must be null"
+    );
+
+    // Roof and floor pins: the #4879 silent-default substitution.
+    for (construction, gt_construction, label) in [
+        (
+            &schema.constructions.roof,
+            &pin["roof_construction"],
+            "roof",
+        ),
+        (
+            &schema.constructions.floor,
+            &pin["floor_construction"],
+            "floor",
+        ),
+    ] {
+        assert_eq!(
+            construction.name,
+            gt_construction["name"].as_str().unwrap(),
+            "{label} construction name pin"
+        );
+        let gt_layers = gt_construction["layers"]
+            .as_array()
+            .expect("golden default layers");
+        assert_eq!(construction.layers.len(), gt_layers.len());
+        for (layer, gt_layer) in construction.layers.iter().zip(gt_layers.iter()) {
+            assert_eq!(layer.name, gt_layer["name"].as_str().unwrap());
+            assert_close(
+                layer.thickness,
+                golden_f64(gt_layer, "thickness"),
+                "default layer thickness pin",
+            );
+        }
+        let window = construction
+            .window
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label} construction window pin must be present"));
+        let gt_window = &gt_construction["window"];
+        assert_close(
+            window.window_area,
+            golden_f64(gt_window, "window_area"),
+            "default window area pin",
+        );
+        assert_close(
+            window.window_u_value,
+            golden_f64(gt_window, "window_u_value"),
+            "default window u-value pin",
+        );
+        assert_close(
+            window.window_shgc,
+            golden_f64(gt_window, "window_shgc"),
+            "default window shgc pin",
+        );
+    }
+
+    assert!(
+        schema.constructions.interzone.is_none(),
+        "interzone pin must be null (#4879)"
+    );
+}
+
+#[test]
+fn bimcraft_house_parser_matches_ground_truth() {
+    bimcraft_parser_matches_ground_truth("house");
+}
+
+#[test]
+fn bimcraft_variant_a_parser_matches_ground_truth() {
+    bimcraft_parser_matches_ground_truth("variantA");
+}
+
+#[test]
+fn bimcraft_variant_b_parser_matches_ground_truth() {
+    bimcraft_parser_matches_ground_truth("variantB");
+}
+
+#[test]
+fn bimcraft_house_mapper_matches_pinned_output() {
+    bimcraft_mapper_matches_pinned_output("house");
+}
+
+#[test]
+fn bimcraft_variant_a_mapper_matches_pinned_output() {
+    bimcraft_mapper_matches_pinned_output("variantA");
+}
+
+#[test]
+fn bimcraft_variant_b_mapper_matches_pinned_output() {
+    bimcraft_mapper_matches_pinned_output("variantB");
+}
