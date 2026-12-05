@@ -161,7 +161,10 @@ fn extract_space_floor_area(model: &IfcModel, space: &IfcSpace) -> Option<f64> {
     let x_dim = extract_nth_real(&profile_entity.args, 2)?;
     let y_dim = extract_nth_real(&profile_entity.args, 3)?;
 
-    let area = x_dim * y_dim;
+    // Profile dimensions are lengths in the file's declared length
+    // unit; the area is in square metres (issue #4876).
+    let factor = length_unit_factor(model);
+    let area = (x_dim * factor) * (y_dim * factor);
     if area > 0.0 {
         Some(area)
     } else {
@@ -205,7 +208,20 @@ fn extract_space_height(model: &IfcModel, space: &IfcSpace) -> Option<f64> {
     }
 
     let depth = extract_nth_real(&extruded_entity.args, 2)?;
-    Some(depth).filter(|&v| v > 0.0)
+    // Extrusion depth is a length in the file's declared length unit;
+    // the zone height is in metres (issue #4876).
+    let depth_m = depth * length_unit_factor(model);
+    Some(depth_m).filter(|&v| v > 0.0)
+}
+
+/// The model's length-unit conversion factor, guarding against a
+/// hand-built model carrying the zero default.
+fn length_unit_factor(model: &IfcModel) -> f64 {
+    if model.length_unit_factor > 0.0 {
+        model.length_unit_factor
+    } else {
+        1.0
+    }
 }
 
 /// Build a map from space id → set of contained element ids.
