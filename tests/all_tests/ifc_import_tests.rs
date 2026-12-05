@@ -496,6 +496,55 @@ fn round_trip_commercial_via_ifc_preserves_zones() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Millimetre-authored fixture (issue #4876 regression)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn millimetre_fixture_layer_thicknesses_are_converted_to_metres() {
+    // millimetre.ifc is sample.ifc re-authored in millimetres: the
+    // project length unit is .MILLI. .METRE. and the raw layer
+    // thicknesses are 100 / 50 / 100 / 200. Before the #4876 fix the
+    // parser stored those raw values as metres (a 300 m wall).
+    let path = fixtures_dir().join("millimetre.ifc");
+    let model = IfcParser::from_path(&path).expect("parses millimetre.ifc");
+    assert_eq!(model.length_unit_factor, 0.001);
+    assert_eq!(model.material_layers.len(), 4);
+    let thicknesses: Vec<f64> = model.material_layers.iter().map(|l| l.thickness).collect();
+    for (got, want) in thicknesses.iter().zip([0.100, 0.050, 0.100, 0.200]) {
+        assert!(
+            (got - want).abs() < 1e-12,
+            "layer thickness should be {want} m, got {got}"
+        );
+    }
+}
+
+#[test]
+fn millimetre_fixture_converts_to_same_schema_as_metre_sample() {
+    let mm_schema = import_ifc(fixtures_dir().join("millimetre.ifc")).expect("imports mm fixture");
+    let m_schema = import_ifc(fixtures_dir().join("sample.ifc")).expect("imports sample.ifc");
+
+    // Wall: concrete 100 mm + insulation 50 mm = 0.150 m, exactly as
+    // the metre-authored sample.
+    let total_wall_thickness: f64 = mm_schema
+        .constructions
+        .wall
+        .layers
+        .iter()
+        .map(|l| l.thickness)
+        .sum();
+    assert!(
+        (total_wall_thickness - 0.150).abs() < 1e-9,
+        "wall thickness should be 0.150 m, got {total_wall_thickness}"
+    );
+    assert_eq!(
+        mm_schema.constructions.wall.layers.len(),
+        m_schema.constructions.wall.layers.len()
+    );
+    assert!((mm_schema.constructions.floor.layers[0].thickness - 0.200).abs() < 1e-9);
+    assert!((mm_schema.constructions.roof.layers[0].thickness - 0.100).abs() < 1e-9);
+}
+
 #[test]
 fn parser_recognizes_ifcwindow_and_ifcdoor() {
     let src = "\

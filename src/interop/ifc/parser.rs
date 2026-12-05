@@ -174,7 +174,7 @@ pub struct GenericEntity {
 /// entity map keyed by id for resolving cross-references. The mapper in
 /// [`super::mapping`] walks these structures to build a
 /// [`crate::api::schema::SimulationSchemaV1`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct IfcModel {
     /// Schema identifier from `FILE_SCHEMA(('IFC4'))` — the parser
     /// currently accepts only `'IFC4'`. Set to `None` if the file did
@@ -218,8 +218,44 @@ pub struct IfcModel {
     /// Materials (`IFCMATERIAL`) keyed by id.
     pub materials: HashMap<u64, String>,
 
+    /// Conversion factor from the file's declared length unit to
+    /// metres (issue #4876): 0.001 for a millimetre-authored file,
+    /// 1.0 for a metre-authored file or when the file declares no
+    /// length unit. Every raw length read from the file (material
+    /// layer thicknesses in this module, profile dimensions and
+    /// extrusion depths in [`super::geometry`]) is multiplied by this
+    /// factor at parse/extraction time, so all lengths stored on the
+    /// model are in metres.
+    pub length_unit_factor: f64,
+
     /// Every other entity, keyed by id.
     pub entities: HashMap<u64, GenericEntity>,
+}
+
+impl Default for IfcModel {
+    fn default() -> Self {
+        Self {
+            schema: None,
+            buildings: Vec::new(),
+            storeys: Vec::new(),
+            walls: Vec::new(),
+            slabs: Vec::new(),
+            roofs: Vec::new(),
+            spaces: Vec::new(),
+            windows: Vec::new(),
+            doors: Vec::new(),
+            material_associations: Vec::new(),
+            layer_set_usages: Vec::new(),
+            layer_sets: Vec::new(),
+            material_layers: Vec::new(),
+            layer_set_usage_targets: HashMap::new(),
+            materials: HashMap::new(),
+            // No declared unit means IFC lengths are taken as metres,
+            // matching the pre-#4876 behaviour for unit-less files.
+            length_unit_factor: 1.0,
+            entities: HashMap::new(),
+        }
+    }
 }
 
 /// `IFCMATERIALLAYERSETUSAGE` decoded minimally — just enough to walk
@@ -270,6 +306,10 @@ impl IfcParser {
         }
         let mut model = IfcModel::default();
         model.schema = schema;
+        // Units are resolved before classification: the project unit
+        // assignment can appear anywhere in the DATA section relative
+        // to the entities whose lengths it scales (issue #4876).
+        model.length_unit_factor = compute_length_unit_factor(&raw);
         for entity in raw {
             Self::classify(entity, &mut model)?;
         }
@@ -407,9 +447,12 @@ impl IfcParser {
                 let material_id = extract_nth_ref(&entity.args, 0).ok_or_else(|| {
                     IfcError::parse_error(entity.line, "IFCMATERIALLAYER missing material ref")
                 })?;
-                let thickness = extract_nth_real(&entity.args, 1).ok_or_else(|| {
+                let raw_thickness = extract_nth_real(&entity.args, 1).ok_or_else(|| {
                     IfcError::parse_error(entity.line, "IFCMATERIALLAYER missing LayerThickness")
                 })?;
+                // LayerThickness is an IfcLengthMeasure in the file's
+                // declared length unit; store metres (issue #4876).
+                let thickness = raw_thickness * model.length_unit_factor;
                 let category = extract_nth_quoted(&entity.args, 5).unwrap_or_default();
                 model.material_layers.push(MaterialLayerSpec {
                     id: entity.id,
@@ -501,6 +544,145 @@ fn parse_root_like(entity: &RawEntity) -> Result<(String, String), IfcError> {
     })?;
     let name = extract_nth_quoted(&entity.args, 2).unwrap_or_default();
     Ok((global_id, name))
+}
+
+/// Resolve the file's declared length unit to a metres conversion
+/// factor (issue #4876).
+///
+/// Follows `IfcProject.UnitsInContext` → `IfcUnitAssignment.Units`
+/// and picks the first entry that is a length unit. When the file has
+/// no project or no unit assignment, any `IfcSIUnit` /
+/// `IfcConversionBasedUnit` length unit in the file is used. Files
+/// that declare no length unit keep the historical behaviour: lengths
+/// are taken as metres (factor 1.0).
+fn compute_length_unit_factor(raw: &[RawEntity]) -> f64 {
+    let by_id: HashMap<u64, &RawEntity> = raw.iter().map(|e| (e.id, e)).collect();
+
+    let mut candidates: Vec<u64> = Vec::new();
+    if let Some(project) = raw.iter().find(|e| e.name == "IFCPROJECT") {
+        // IfcProject: (GlobalId, OwnerHistory, Name, Description,
+        // ObjectType, LongName, Phase, RepresentationContexts,
+        // UnitsInContext) — UnitsInContext is argument 8.
+        if let Some(assignment_id) = extract_nth_ref(&project.args, 8) {
+            if let Some(assignment) = by_id.get(&assignment_id) {
+                if assignment.name == "IFCUNITASSIGNMENT" {
+                    if let Some(ids) = extract_nth_ref_list(&assignment.args, 0) {
+                        candidates = ids;
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        candidates = raw
+            .iter()
+            .filter(|e| e.name == "IFCSIUNIT" || e.name == "IFCCONVERSIONBASEDUNIT")
+            .map(|e| e.id)
+            .collect();
+    }
+
+    for id in candidates {
+        if let Some(entity) = by_id.get(&id) {
+            if let Some(factor) = length_factor_of_unit(entity, &by_id, 0) {
+                if factor > 0.0 && factor.is_finite() {
+                    return factor;
+                }
+            }
+        }
+    }
+    1.0
+}
+
+/// Metres-per-unit factor for one unit entity, or `None` when the
+/// entity is not a length unit this parser can resolve.
+///
+/// - `IFCSIUNIT(Dimensions, UnitType, Prefix, Name)`: only
+///   `.LENGTHUNIT.` / `.METRE.` resolves, scaled by the SI prefix.
+/// - `IFCCONVERSIONBASEDUNIT(Dimensions, Name, UnitType,
+///   ConversionFactor)`: the factor is the referenced
+///   `IfcMeasureWithUnit` value times the scale of its own unit
+///   component (e.g. inch = 25.4 × the millimetre SI unit = 0.0254 m).
+fn length_factor_of_unit(
+    entity: &RawEntity,
+    by_id: &HashMap<u64, &RawEntity>,
+    depth: usize,
+) -> Option<f64> {
+    if depth > 4 {
+        return None;
+    }
+    match entity.name.as_str() {
+        "IFCSIUNIT" => {
+            let unit_type = extract_nth_enum(&entity.args, 1)?;
+            if unit_type != ".LENGTHUNIT." {
+                return None;
+            }
+            let name = extract_nth_enum(&entity.args, 3)?;
+            if name != ".METRE." {
+                return None;
+            }
+            let prefix = extract_nth_enum(&entity.args, 2);
+            Some(si_prefix_factor(prefix.as_deref()))
+        }
+        "IFCCONVERSIONBASEDUNIT" => {
+            let unit_type = extract_nth_enum(&entity.args, 2)?;
+            if unit_type != ".LENGTHUNIT." {
+                return None;
+            }
+            let measure_id = extract_nth_ref(&entity.args, 3)?;
+            let measure = by_id.get(&measure_id)?;
+            if measure.name != "IFCMEASUREWITHUNIT" {
+                return None;
+            }
+            // IfcMeasureWithUnit(ValueComponent, UnitComponent).
+            let value_arg = extract_nth_arg(&measure.args, 0)?;
+            let value = extract_measure_value(&value_arg)?;
+            let component_factor = extract_nth_ref(&measure.args, 1)
+                .and_then(|id| by_id.get(&id))
+                .and_then(|unit| length_factor_of_unit(unit, by_id, depth + 1))
+                .unwrap_or(1.0);
+            Some(value * component_factor)
+        }
+        _ => None,
+    }
+}
+
+/// Scale of an SI prefix enum (`.MILLI.` → 0.001); a missing prefix
+/// (`$`) is the base unit itself.
+fn si_prefix_factor(prefix: Option<&str>) -> f64 {
+    match prefix {
+        Some(".EXA.") => 1e18,
+        Some(".PETA.") => 1e15,
+        Some(".TERA.") => 1e12,
+        Some(".GIGA.") => 1e9,
+        Some(".MEGA.") => 1e6,
+        Some(".KILO.") => 1e3,
+        Some(".HECTO.") => 1e2,
+        Some(".DECA.") => 1e1,
+        Some(".DECI.") => 1e-1,
+        Some(".CENTI.") => 1e-2,
+        Some(".MILLI.") => 1e-3,
+        Some(".MICRO.") => 1e-6,
+        Some(".NANO.") => 1e-9,
+        Some(".PICO.") => 1e-12,
+        Some(".FEMTO.") => 1e-15,
+        Some(".ATTO.") => 1e-18,
+        _ => 1.0,
+    }
+}
+
+/// Numeric value inside a typed measure argument such as
+/// `IFCLENGTHMEASURE(25.4)`; a bare real is accepted as-is.
+fn extract_measure_value(arg: &str) -> Option<f64> {
+    let s = arg.trim();
+    if let Some(open) = s.find('(') {
+        let close = s.rfind(')')?;
+        if close <= open {
+            return None;
+        }
+        s[open + 1..close].trim().parse::<f64>().ok()
+    } else {
+        s.parse::<f64>().ok()
+    }
 }
 
 /// Extract the n-th argument (0-indexed) from a comma-separated arg
@@ -714,6 +896,58 @@ END-ISO-10303-21;
         assert_eq!(model.layer_set_usages.len(), 1);
         assert_eq!(model.material_associations.len(), 1);
         assert_eq!(model.material_associations[0].related_object_ids, vec![1]);
+    }
+
+    #[test]
+    fn converts_millimetre_layer_thickness_to_metres() {
+        // Issue #4876: a millimetre-authored file (the common real-world
+        // case) must not import a 200 mm layer as a 200 m layer.
+        let src = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#15=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#16=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#18=IFCUNITASSIGNMENT((#15,#16));
+#20=IFCPROJECT('0Pr0jGu1D000000000000',#2,'Project',$,$,$,$,(#19),#18);
+#10=IFCMATERIAL('Brick',$,'brick');
+#11=IFCMATERIALLAYER(#10,200.,$,'BrickLayer',$,$,$);
+ENDSEC;
+END-ISO-10303-21;
+";
+        let model = IfcParser::from_str(src).expect("parses");
+        assert_eq!(model.length_unit_factor, 0.001);
+        assert_eq!(model.material_layers.len(), 1);
+        assert!((model.material_layers[0].thickness - 0.200).abs() < 1e-12);
+    }
+
+    #[test]
+    fn converts_inch_conversion_based_unit_to_metres() {
+        // Issue #4876: imperial files declare the length unit as an
+        // IfcConversionBasedUnit (1 inch = 25.4 mm exactly).
+        let src = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#14=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);
+#15=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#16=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(25.4),#15);
+#17=IFCCONVERSIONBASEDUNIT(#14,'inch',.LENGTHUNIT.,#16);
+#18=IFCUNITASSIGNMENT((#17));
+#20=IFCPROJECT('0Pr0jGu1D000000000000',#2,'Project',$,$,$,$,(#19),#18);
+#10=IFCMATERIAL('Plywood',$,'wood');
+#11=IFCMATERIALLAYER(#10,4.,$,'PlywoodLayer',$,$,$);
+ENDSEC;
+END-ISO-10303-21;
+";
+        let model = IfcParser::from_str(src).expect("parses");
+        assert!((model.length_unit_factor - 0.0254).abs() < 1e-12);
+        assert_eq!(model.material_layers.len(), 1);
+        assert!((model.material_layers[0].thickness - 0.1016).abs() < 1e-9);
     }
 
     #[test]
