@@ -47,7 +47,7 @@ tempfile = "3.27"
 # Thread-local DebuggingRecorder lets metric-assertion tests run in parallel
 # without touching the process-global recorder (same pattern as the root
 # crate's ONNX tests in `src/ai/surrogate.rs`).
-metrics-util = "0.20"
+metrics-util = "0.21"
 
 [features]
 # `multi-zone` is required by the MCP thermal-model tool surface (ThermalModel::<VectorField>).
