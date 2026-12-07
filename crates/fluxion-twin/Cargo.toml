@@ -43,11 +43,11 @@ wiring-tracing = []
 multi-zone = []
 
 [dev-dependencies]
-approx = "0.5"
+approx = "0.7"
 rand = "0.10"
 rand_distr = "0.6"
 mockito = "1.7"
 # `DebuggingRecorder` + `metrics::with_local_recorder` lets tests assert on
 # emitted observations without polluting the process-global Prometheus
 # recorder (same pattern as the main crate, Issue #2498).
-metrics-util = "0.20"
+metrics-util = "0.21"

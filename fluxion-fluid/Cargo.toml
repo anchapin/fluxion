@@ -16,7 +16,7 @@ nalgebra.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
-approx = "0.5"
+approx = "0.7"
 criterion = "0.8"
 shipyard = "0.11"
 hecs = "0.11"

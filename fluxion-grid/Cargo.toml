@@ -37,5 +37,5 @@ nalgebra.workspace = true
 fluxion-fluid = { path = "../fluxion-fluid", optional = true }
 
 [dev-dependencies]
-approx = "0.5"
+approx = "0.7"
 proptest = "1.5"
