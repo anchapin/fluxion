@@ -15,6 +15,7 @@ pub mod multi_zone;
 pub mod performance;
 pub mod topology;
 pub mod validation;
+pub mod view;
 
 // Issue #2929: the previous `mod commands { pub mod import; }` and
 // `mod commands::cross_validation` sub-tree only existed to back the old
@@ -433,6 +434,18 @@ pub enum Commands {
     Topology {
         #[command(subcommand)]
         command: TopologyCommand,
+    },
+
+    /// Interactively view a simulation output JSON in the terminal (Issue #4896).
+    ///
+    /// Opens a read-only TUI over a `SimulationOutput` JSON file (for
+    /// example the `fluxion_out_results.json` written by a direct
+    /// simulation run): zone temperatures on a data-driven color
+    /// scale, an hourly end-use chart, and keyboard scrubbing across
+    /// the run's hours. The file is never modified.
+    View {
+        /// Path to the simulation output JSON file
+        input: PathBuf,
     },
 
     /// Backward-compatibility alias for `fluxion topology export` (Issue #3966).
@@ -1564,6 +1577,10 @@ pub fn run_cli() -> Result<()> {
     })?;
 
     match command {
+        Commands::View { input } => {
+            view::run(&input)?;
+        }
+
         Commands::Topology { command } => {
             topology::dispatch(command)?;
         }

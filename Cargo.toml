@@ -381,6 +381,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Date/time handling for reports
 chrono = { version = "0.4", features = ["serde"] }
 
+# Terminal UI for the `fluxion view` results viewer (Issue #4896).
+# ratatui (MIT) renders with ANSI blocks/braille in any terminal and
+# ships a headless test backend, so the viewer is snapshot-testable in
+# CI; crossterm (MIT) is its terminal backend and the key-event source.
+ratatui = "0.30"
+crossterm = "0.29"
+
 # UUID generation for LiveTwin (Issue #2025)
 uuid = { workspace = true, features = ["serde", "v4"] }
 
