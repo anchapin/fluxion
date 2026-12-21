@@ -109,12 +109,12 @@ jobs:
           command: rustup toolchain install stable --profile default
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39  # v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c  # v2
         with:
           tool: cargo-nextest
 
       - name: Cache cargo (perf-lane)
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2
         with:
           shared-key: perf-lane
           cache-on-failure: true
