@@ -107,7 +107,9 @@ fn build_zones(model: &IfcModel, _space_map: &HashMap<u64, &IfcSpace>) -> Vec<Zo
             let height = extract_space_height(model, space).unwrap_or(DEFAULT_ZONE_HEIGHT_M);
             let volume = floor_area * height;
             ZoneGeometry {
-                name: space.name.clone(),
+                // Issue #4880 — prefer the human-readable
+                // `IfcSpace.LongName`; fall back to `IfcSpace.Name`.
+                name: space.display_name().to_string(),
                 floor_area,
                 volume,
                 height,
@@ -477,10 +479,53 @@ mod tests {
         let geometry = IfcGeometryParser::parse_model(&model);
 
         for (i, space) in model.spaces.iter().enumerate() {
+            // Issue #4880 — the display name is the LongName when present,
+            // otherwise the space name.
             assert_eq!(
-                geometry.zones[i].name, space.name,
-                "zone name must match space name"
+                geometry.zones[i].name,
+                space.display_name(),
+                "zone name must match the space display name"
             );
         }
+    }
+
+    #[test]
+    fn zone_names_prefer_space_long_name() {
+        // Issue #4880 — the geometry path names zones with the
+        // human-readable `IfcSpace.LongName` when present.
+        let src = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSPACE('0Sp4cGu1D0000000000',#2,'1',$,$,$,$,'Living',.ELEMENT.,.INTERNAL.,$,$);
+ENDSEC;
+END-ISO-10303-21;
+";
+        let model = IfcParser::from_str(&src).expect("parses");
+        let geometry = IfcGeometryParser::parse_model(&model);
+        assert_eq!(geometry.zones.len(), 1);
+        assert_eq!(geometry.zones[0].name, "Living");
+        assert_eq!(model.spaces[0].name, "1");
+    }
+
+    #[test]
+    fn zone_names_fall_back_to_space_name_without_long_name() {
+        let src = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSPACE('0Sp4cGu1D0000000000',#2,'1',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$,$);
+ENDSEC;
+END-ISO-10303-21;
+";
+        let model = IfcParser::from_str(&src).expect("parses");
+        let geometry = IfcGeometryParser::parse_model(&model);
+        assert_eq!(geometry.zones.len(), 1);
+        assert_eq!(geometry.zones[0].name, "1");
+        assert_eq!(model.spaces[0].long_name, None);
     }
 }

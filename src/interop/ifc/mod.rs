@@ -22,14 +22,14 @@
 //! - Zone geometry is extracted via [`IfcGeometryParser`] in [`geometry`]
 //!   using `IfcRelContainedInSpatialStructure` for zone element assignment.
 //!
-//! # Lossless-field contract (issue #2309)
+//! # Lossless-field contract (issue #2309, amended by issue #4880)
 //!
 //! The IFC import-export round-trip preserves the following fields:
 //!
 //! | Field | Preservation guarantee |
 //! |-------|----------------------|
 //! | Zone count | Exact — one [`ZoneGeometry`] per [`IfcSpace`] |
-//! | Zone names | Exact — `IfcSpace.Name` → `ZoneGeometry.name` |
+//! | Zone names | LongName-preferred — `IfcSpace.LongName` (when present and non-empty) else `IfcSpace.Name` → `ZoneGeometry.name`; `IfcSpace.Name` (typically the room number) is preserved on the parsed space (issue #4880) |
 //! | Floor area | Within 0.5 % — falls back to 24 m² default when footprint cannot be decoded |
 //! | Material layers | Exact — [`ConstructionLayer`] per [`IfcMaterialLayer`] (thickness, material name) |
 //! | Wall construction | Exact — layers from `IfcMaterialLayerSet` associated with walls |
