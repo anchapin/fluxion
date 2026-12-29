@@ -700,6 +700,7 @@ END-ISO-10303-21;
             id: 1,
             global_id: "0Sp4cGu1D0000000000".to_string(),
             name: "Zone1".to_string(),
+            long_name: None,
             line: 1,
         });
         model.walls.push(IfcWall::new(
