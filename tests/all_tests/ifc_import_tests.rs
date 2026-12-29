@@ -842,11 +842,18 @@ fn ifc_defaulted_roof_and_floor_constructions_carry_no_window_spec() {
         schema.constructions.floor.window
     );
 
-    // Wall handling is unchanged in this slice: the per-wall glazing
-    // record design is deferred to issue #4875 / PR #4881.
+    // Issue #4878 leaves wall handling untouched: the per-wall glazing
+    // record design is deferred to issue #4875 / PR #4881. On this
+    // model the wall carries no material association, so since issue
+    // #4879 it falls back to the flagged placeholder construction,
+    // which itself carries no window spec.
     assert!(
-        schema.constructions.wall.window.is_some(),
-        "wall construction handling is unchanged by issue #4878"
+        schema.constructions.wall.is_placeholder,
+        "unassociated wall falls back to the placeholder construction"
+    );
+    assert!(
+        schema.constructions.wall.window.is_none(),
+        "placeholder wall construction carries no window spec"
     );
 }
 
