@@ -66,7 +66,7 @@
       "test_binaries": 1
     }
   },
-  "generated_at": "2026-12-29T20:40:53.005747+00:00",
+  "generated_at": "2026-12-29T21:53:50.766979+00:00",
   "repo_root": "unknown",
   "schema_version": 1,
   "scope": {
@@ -82,9 +82,9 @@
     "test_source_files": 419,
     "workspace_ignored": 150,
     "workspace_integration_ignored": 141,
-    "workspace_integration_tests": 3762,
+    "workspace_integration_tests": 3766,
     "workspace_lib_ignored": 9,
     "workspace_lib_tests": 5771,
-    "workspace_tests": 9533
+    "workspace_tests": 9537
   }
 }

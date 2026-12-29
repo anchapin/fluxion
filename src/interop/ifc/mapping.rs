@@ -20,7 +20,15 @@
 //!   conduction solver reads its own geometry from the IFC file at
 //!   simulation time. The scaffold only needs to populate *envelope
 //!   counts* and *material layering*.
-//! - HVAC, windows, doors, property sets — see issue #1343 scope.
+//! - Windows and doors are **parsed and counted**, but they are not
+//!   represented in the schema geometry: the import drops them. The
+//!   [`SchemaMetadata`] description produced by [`IfcToSchema::convert`]
+//!   reports how many `IfcWindow` / `IfcDoor` entities were parsed so
+//!   the loss is explicit instead of silent (issue #4878).
+//! - Per-wall glazing records (a [`SurfaceConstruction::window`] entry
+//!   per wall carrying the openings of that wall) are deferred to the
+//!   per-wall glazing design (issue #4875 / PR #4881).
+//! - HVAC and property sets — see issue #1343 scope.
 //!
 //! # Floor area resolution (issue #4877)
 //!
@@ -153,11 +161,15 @@ impl IfcToSchema {
         // constructions in the import metadata so a consumer can tell a
         // placeholder from file data even without reading the flag.
         let mut description = format!(
-            "Imported from IFC4 STEP file. {} wall(s), {} slab(s), {} roof(s), {} space(s).",
+            "Imported from IFC4 STEP file. {} wall(s), {} slab(s), {} roof(s), {} space(s). \
+             {} window(s) and {} door(s) parsed; openings are not represented in the schema \
+             geometry and are dropped on import (issue #4878).",
             model.walls.len(),
             model.slabs.len(),
             model.roofs.len(),
-            model.spaces.len()
+            model.spaces.len(),
+            model.windows.len(),
+            model.doors.len()
         );
         let placeholder_count = [
             wall_constructions.exterior.is_placeholder,
@@ -529,12 +541,16 @@ fn placeholder_construction(label: &str) -> SurfaceConstruction {
 ///
 /// When no roof carries one, a flagged placeholder is returned instead of
 /// a silent default (issue #4879).
+///
+/// Issue #4878 — the roof never carries glazing: the default
+/// construction would otherwise claim the default window spec
+/// (12 m², U 1.5, SHGC 0.3) on a surface that cannot host it.
 fn resolve_roof_construction(model: &IfcModel) -> SurfaceConstruction {
     for roof in &model.roofs {
         if let Some(c) = resolve_construction_for_product(model, roof.id, "Roof")
             .filter(|c| !c.layers.is_empty())
         {
-            return c;
+            return without_window_spec(c);
         }
     }
     placeholder_construction("Roof")
@@ -545,6 +561,10 @@ fn resolve_roof_construction(model: &IfcModel) -> SurfaceConstruction {
 ///
 /// When no slab carries one, a flagged placeholder is returned instead of
 /// a silent default (issue #4879).
+///
+/// Issue #4878 — like the roof, the floor never carries glazing: the
+/// default construction would otherwise claim the default window spec
+/// (12 m², U 1.5, SHGC 0.3) on a surface that cannot host it.
 fn resolve_floor_construction(model: &IfcModel) -> SurfaceConstruction {
     for slab in &model.slabs {
         // The scaffold treats every slab as a floor candidate. If a
@@ -555,10 +575,26 @@ fn resolve_floor_construction(model: &IfcModel) -> SurfaceConstruction {
         if let Some(c) = resolve_construction_for_product(model, slab.id, "Slab")
             .filter(|c| !c.layers.is_empty())
         {
-            return c;
+            return without_window_spec(c);
         }
     }
     placeholder_construction("Floor")
+}
+
+/// Issue #4878 — clear the glazing spec of a construction on the IFC
+/// import path.
+///
+/// [`SurfaceConstruction::default`] carries a default window (12 m²,
+/// U 1.5, SHGC 0.3). A roof or a floor that fell back to that
+/// default would advertise glazing it does not have, so the spec is
+/// dropped here (material-derived constructions already carry
+/// `window: None` from `resolve_construction_for_product`, and the
+/// placeholder fallback already carries `window: None` too).
+/// The wall construction is intentionally left untouched (per-wall
+/// glazing records are deferred to issue #4875 / PR #4881).
+fn without_window_spec(mut construction: SurfaceConstruction) -> SurfaceConstruction {
+    construction.window = None;
+    construction
 }
 
 /// Resolve a single product's [`SurfaceConstruction`] by walking the
