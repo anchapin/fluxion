@@ -285,7 +285,7 @@ BASELINE_LIB_IGNORED = 9
 # 2026-11-09 (Issue #3983, PR #4652 rebase wave 7): BASELINE_WORKSPACE_TESTS 9167 -> 9177
 # 2026-11-09 (Train PR #4672 union ratchet, post-weather-unblock merge wave): BASELINE_WORKSPACE_TESTS 9177 -> 9185
 # 2026-11-09 (Train PR #4673 union ratchet, post-#4672 wave): BASELINE_WORKSPACE_TESTS 9185 -> 9191
-BASELINE_WORKSPACE_TESTS = 9517  # 2026-12-29 (Issue #4880): 9508 -> 9517, +9 IFC tests (7 lib + 2 integration). Prior: 2026-12-18 (Issue #4876, PR #4890 rebase): 9504 -> 9508, +4 IFC tests (2 lib + 2 integration). Prior: 2026-12-16 (Issue #4896): 9491 -> 9504, +13 src/cli/view.rs tests.
+BASELINE_WORKSPACE_TESTS = 9521  # 2026-12-29 (Issue #4878): 9517 -> 9521, +4 IFC integration tests (openings metadata + roof/floor window-spec gating). Prior: 2026-12-29 (Issue #4880): 9508 -> 9517, +9 IFC tests (7 lib + 2 integration). Prior: 2026-12-18 (Issue #4876, PR #4890 rebase): 9504 -> 9508, +4 IFC tests (2 lib + 2 integration). Prior: 2026-12-16 (Issue #4896): 9491 -> 9504, +13 src/cli/view.rs tests.
                                   # 2026-10-07 (Issue #4204): 8890 -> 8891 — one new steady-state test in tests/dhat_batched_surrogate_zero_growth.rs (predict_loads_into_with_scratch_zero_steady_state_growth). Stacked on the 2026-09-29 #4299-supersede baseline of 8890.
 
                                   # 2026-09-29 (Issue #4192): 8873 -> 8881 — collapse triplicated EPW decoder; 8 new tests in fluxion-core/src/weather/epw.rs (shared-fixture agreement, truncated/missing-field skips, 8760-count fixture guard, sentinel coercion). Stacked on #4155's 8873 baseline.

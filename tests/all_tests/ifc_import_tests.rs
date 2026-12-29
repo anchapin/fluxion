@@ -620,3 +620,144 @@ fn zone_name_falls_back_to_ifc_space_name_without_long_name() {
     assert_eq!(schema.geometry.zones.len(), 1);
     assert_eq!(schema.geometry.zones[0].name, "1");
 }
+
+// ---------------------------------------------------------------------------
+// Openings — windows and doors (issue #4878)
+// ---------------------------------------------------------------------------
+
+/// IFC4 model with one space, one wall, one floor slab, one roof plus
+/// **one window and one door**, and deliberately *no* material
+/// associations. Without an association the roof/slab fall back to
+/// `SurfaceConstruction::default()`, which used to smuggle the default
+/// window spec (12 m², U 1.5, SHGC 0.3) onto a roof and a floor that
+/// cannot host glazing.
+///
+/// The committed fixtures under `tests/fixtures/ifc/` carry no
+/// `IFCWINDOW` / `IFCDOOR` entities (the BIMCraft sample-house
+/// fixture of issue #4875 is not on `develop` yet — it arrives with
+/// PR #4881), so the opening-bearing model is built in-test here.
+const MODEL_WITH_OPENINGS: &str = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSPACE('0Sp4cGu1D0000000000',#2,'Zone1','Zone 1',$,$,$,$,.ELEMENT.,.INTERNAL.,$);
+#2=IFCWALL('0W4llGu1D00000000000',#1,'Wall-N','Wall',$,$,$,$,.NOTDEFINED.);
+#3=IFCSLAB('0Sl4bGu1D000000000000',#1,'Slab','Floor',$,$,$,$,.FLOOR.);
+#4=IFCROOF('0R00fGu1D0000000000000',#1,'Roof','Roof',$,$,$,$,.NOTDEFINED.);
+#5=IFCWINDOW('0W1nd0wGu1D0000000000',#1,'Window-1','Test window',$,$,$,$,.NOTDEFINED.);
+#6=IFCDOOR('0D00rGu1D000000000000',#1,'Door-1','Test door',$,$,$,$,.NOTDEFINED.);
+ENDSEC;
+END-ISO-10303-21;
+";
+
+#[test]
+fn ifc_import_metadata_reports_parsed_window_and_door_counts() {
+    let model = IfcParser::from_str(MODEL_WITH_OPENINGS).expect("parses");
+    assert_eq!(model.windows.len(), 1, "expected 1 IfcWindow");
+    assert_eq!(model.doors.len(), 1, "expected 1 IfcDoor");
+
+    let schema = IfcToSchema::new().convert(&model).expect("converts");
+    let description = schema.metadata.description.to_lowercase();
+
+    assert!(
+        description.contains(&format!("{} window(s)", model.windows.len())),
+        "metadata must report the parsed window count, got: {}",
+        schema.metadata.description
+    );
+    assert!(
+        description.contains(&format!("{} door(s)", model.doors.len())),
+        "metadata must report the parsed door count, got: {}",
+        schema.metadata.description
+    );
+    assert!(
+        description.contains("not represented in the schema"),
+        "metadata must state that openings are not represented in the schema, got: {}",
+        schema.metadata.description
+    );
+    assert!(
+        description.contains("dropped on import"),
+        "metadata must state that openings are dropped on import, got: {}",
+        schema.metadata.description
+    );
+}
+
+#[test]
+fn ifc_import_drops_openings_from_schema_geometry() {
+    let model = IfcParser::from_str(MODEL_WITH_OPENINGS).expect("parses");
+    let schema = IfcToSchema::new().convert(&model).expect("converts");
+
+    // The openings never become geometry: no surface, no per-wall
+    // glazing record — the metadata is the only place they show up.
+    assert!(
+        schema.geometry.surfaces.is_empty(),
+        "openings are not represented in the schema geometry"
+    );
+    assert!(
+        schema.metadata.description.contains("window(s)"),
+        "openings are reported in the metadata instead"
+    );
+}
+
+#[test]
+fn ifc_defaulted_roof_and_floor_constructions_carry_no_window_spec() {
+    let model = IfcParser::from_str(MODEL_WITH_OPENINGS).expect("parses");
+    let schema = IfcToSchema::new().convert(&model).expect("converts");
+
+    // Roof and floor fall back to `SurfaceConstruction::default()`
+    // here (no material association), whose default window spec
+    // (12 m², U 1.5, SHGC 0.3) must not survive on the IFC path.
+    assert!(
+        schema.constructions.roof.window.is_none(),
+        "roof must not claim the default window spec, got {:?}",
+        schema.constructions.roof.window
+    );
+    assert!(
+        schema.constructions.floor.window.is_none(),
+        "floor must not claim the default window spec, got {:?}",
+        schema.constructions.floor.window
+    );
+
+    // Wall handling is unchanged in this slice: the per-wall glazing
+    // record design is deferred to issue #4875 / PR #4881.
+    assert!(
+        schema.constructions.wall.window.is_some(),
+        "wall construction handling is unchanged by issue #4878"
+    );
+}
+
+#[test]
+fn committed_fixture_import_has_no_glazing_on_roof_or_floor() {
+    let path = fixtures_dir().join("sample.ifc");
+    let model = IfcParser::from_path(&path).expect("parses sample.ifc");
+    let schema = IfcToSchema::new().convert(&model).expect("converts");
+
+    assert!(
+        schema.constructions.roof.window.is_none(),
+        "roof must not claim the default window spec, got {:?}",
+        schema.constructions.roof.window
+    );
+    assert!(
+        schema.constructions.floor.window.is_none(),
+        "floor must not claim the default window spec, got {:?}",
+        schema.constructions.floor.window
+    );
+
+    // The metadata counts match the parser's counts for the same file.
+    let description = schema.metadata.description.to_lowercase();
+    assert!(
+        description.contains(&format!("{} window(s)", model.windows.len())),
+        "metadata must report the parsed window count, got: {}",
+        schema.metadata.description
+    );
+    assert!(
+        description.contains(&format!("{} door(s)", model.doors.len())),
+        "metadata must report the parsed door count, got: {}",
+        schema.metadata.description
+    );
+
+    // The schema still serializes with the cleared constructions.
+    let json = serde_json::to_string(&schema).expect("schema serializes");
+    assert!(json.contains("\"constructions\""));
+}
