@@ -189,6 +189,60 @@ pub struct GenericEntity {
     pub line: usize,
 }
 
+/// A decoded `IFCRELDEFINESBYPROPERTIES` relationship (issue #4877).
+///
+/// Links objects (typically `IfcSpace`) to the property set or
+/// quantity set that carries their data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelDefinesByProperties {
+    pub id: u64,
+    /// Objects the property / quantity set is attached to.
+    pub related_object_ids: Vec<u64>,
+    /// The `IfcPropertySetDefinition` the relationship points at — an
+    /// `IfcElementQuantity` (e.g. `Qto_SpaceBaseQuantities`) or an
+    /// `IfcPropertySet` that wraps one.
+    pub relating_property_definition_id: u64,
+    pub line: usize,
+}
+
+/// A decoded `IFCELEMENTQUANTITY` (a quantity set, issue #4877).
+///
+/// `name` is the quantity-set name — `Qto_SpaceBaseQuantities` for the
+/// IFC4 space base quantities.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementQuantity {
+    pub id: u64,
+    pub name: String,
+    /// STEP ids of the `IfcQuantity*` records carried by this set.
+    pub quantity_ids: Vec<u64>,
+    pub line: usize,
+}
+
+/// A decoded `IFCQUANTITYAREA` (an area quantity value, issue #4877).
+///
+/// `area_value` is the declared `IfcAreaMeasure`. It carries its own
+/// area unit context, so it is stored as declared and is never scaled
+/// by the file's length-unit factor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuantityArea {
+    pub id: u64,
+    /// Quantity name — `GrossFloorArea` / `NetFloorArea` for the space
+    /// base quantities.
+    pub name: String,
+    pub area_value: f64,
+    pub line: usize,
+}
+
+/// A decoded `IFCPROPERTYSET` (issue #4877).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertySet {
+    pub id: u64,
+    pub name: String,
+    /// STEP ids of the properties / quantity sets carried by this set.
+    pub has_property_ids: Vec<u64>,
+    pub line: usize,
+}
+
 /// Decoded IFC4 model.
 ///
 /// Holds the typed records for the four MVP entities and a generic
@@ -239,6 +293,17 @@ pub struct IfcModel {
     /// Materials (`IFCMATERIAL`) keyed by id.
     pub materials: HashMap<u64, String>,
 
+    /// Property / quantity relationships (`IFCRELDEFINESBYPROPERTIES`,
+    /// issue #4877).
+    pub property_relations: Vec<RelDefinesByProperties>,
+    /// Element quantity sets (`IFCELEMENTQUANTITY`, issue #4877) —
+    /// e.g. `Qto_SpaceBaseQuantities`.
+    pub element_quantities: Vec<ElementQuantity>,
+    /// Area quantities (`IFCQUANTITYAREA`, issue #4877).
+    pub quantity_areas: Vec<QuantityArea>,
+    /// Property sets (`IFCPROPERTYSET`, issue #4877).
+    pub property_sets: Vec<PropertySet>,
+
     /// Conversion factor from the file's declared length unit to
     /// metres (issue #4876): 0.001 for a millimetre-authored file,
     /// 1.0 for a metre-authored file or when the file declares no
@@ -271,6 +336,10 @@ impl Default for IfcModel {
             material_layers: Vec::new(),
             layer_set_usage_targets: HashMap::new(),
             materials: HashMap::new(),
+            property_relations: Vec::new(),
+            element_quantities: Vec::new(),
+            quantity_areas: Vec::new(),
+            property_sets: Vec::new(),
             // No declared unit means IFC lengths are taken as metres,
             // matching the pre-#4876 behaviour for unit-less files.
             length_unit_factor: 1.0,
@@ -526,6 +595,90 @@ impl IfcParser {
                     material_id,
                     line: entity.line,
                 });
+            }
+            "IFCRELDEFINESBYPROPERTIES" => {
+                // IFCRELDEFINESBYPROPERTIES(GlobalId, OwnerHistory, Name,
+                //   Description, RelatedObjects, RelatingPropertyDefinition).
+                let related_object_ids = extract_nth_ref_list(&entity.args, 4).unwrap_or_default();
+                let relating_property_definition_id =
+                    extract_nth_ref(&entity.args, 5).unwrap_or_default();
+                model.property_relations.push(RelDefinesByProperties {
+                    id: entity.id,
+                    related_object_ids,
+                    relating_property_definition_id,
+                    line: entity.line,
+                });
+                model.entities.insert(
+                    entity.id,
+                    GenericEntity {
+                        id: entity.id,
+                        name: entity.name,
+                        args: entity.args,
+                        line: entity.line,
+                    },
+                );
+            }
+            "IFCELEMENTQUANTITY" => {
+                // IFCELEMENTQUANTITY(GlobalId, OwnerHistory, Name,
+                //   Description, MethodOfMeasurement, Quantities).
+                let name = extract_nth_quoted(&entity.args, 2).unwrap_or_default();
+                let quantity_ids = extract_nth_ref_list(&entity.args, 5).unwrap_or_default();
+                model.element_quantities.push(ElementQuantity {
+                    id: entity.id,
+                    name,
+                    quantity_ids,
+                    line: entity.line,
+                });
+                model.entities.insert(
+                    entity.id,
+                    GenericEntity {
+                        id: entity.id,
+                        name: entity.name,
+                        args: entity.args,
+                        line: entity.line,
+                    },
+                );
+            }
+            "IFCQUANTITYAREA" => {
+                // IFCQUANTITYAREA(Name, Description, Unit, AreaValue, Formula).
+                let name = extract_nth_quoted(&entity.args, 0).unwrap_or_default();
+                let area_value = extract_nth_real(&entity.args, 3).unwrap_or_default();
+                model.quantity_areas.push(QuantityArea {
+                    id: entity.id,
+                    name,
+                    area_value,
+                    line: entity.line,
+                });
+                model.entities.insert(
+                    entity.id,
+                    GenericEntity {
+                        id: entity.id,
+                        name: entity.name,
+                        args: entity.args,
+                        line: entity.line,
+                    },
+                );
+            }
+            "IFCPROPERTYSET" => {
+                // IFCPROPERTYSET(GlobalId, OwnerHistory, Name, Description,
+                //   HasProperties).
+                let name = extract_nth_quoted(&entity.args, 2).unwrap_or_default();
+                let has_property_ids = extract_nth_ref_list(&entity.args, 4).unwrap_or_default();
+                model.property_sets.push(PropertySet {
+                    id: entity.id,
+                    name,
+                    has_property_ids,
+                    line: entity.line,
+                });
+                model.entities.insert(
+                    entity.id,
+                    GenericEntity {
+                        id: entity.id,
+                        name: entity.name,
+                        args: entity.args,
+                        line: entity.line,
+                    },
+                );
             }
             _ => {
                 // Capture every other entity for cross-reference lookup
@@ -827,7 +980,11 @@ fn extract_enum(args: &str, n: usize) -> Option<String> {
     extract_nth_enum(args, n)
 }
 
-fn extract_nth_ref(args: &str, n: usize) -> Option<u64> {
+/// Extract the n-th argument of an entity body as an entity reference.
+///
+/// `pub(crate)` so the mapper can walk relationship entities that are
+/// kept in the generic entity map (issue #4877).
+pub(crate) fn extract_nth_ref(args: &str, n: usize) -> Option<u64> {
     let arg = extract_nth_arg(args, n)?;
     let s = arg.trim();
     let bytes = s.as_bytes();
@@ -837,7 +994,12 @@ fn extract_nth_ref(args: &str, n: usize) -> Option<u64> {
     s[1..].parse().ok()
 }
 
-fn extract_nth_ref_list(args: &str, n: usize) -> Option<Vec<u64>> {
+/// Extract the n-th argument of an entity body as a list of entity
+/// references.
+///
+/// `pub(crate)` so the mapper can walk relationship entities that are
+/// kept in the generic entity map (issue #4877).
+pub(crate) fn extract_nth_ref_list(args: &str, n: usize) -> Option<Vec<u64>> {
     let arg = extract_nth_arg(args, n)?;
     let s = arg.trim();
     if !s.starts_with('(') || !s.ends_with(')') {

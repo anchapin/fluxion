@@ -620,3 +620,126 @@ fn zone_name_falls_back_to_ifc_space_name_without_long_name() {
     assert_eq!(schema.geometry.zones.len(), 1);
     assert_eq!(schema.geometry.zones[0].name, "1");
 }
+// ---------------------------------------------------------------------------
+// Issue #4877 — zone floor areas and storey counts.
+// ---------------------------------------------------------------------------
+
+/// Two-storey file whose two spaces declare *different* space base
+/// quantities: SpaceA a `GrossFloorArea` of 12.5 m², SpaceB a
+/// `NetFloorArea` of 8.25 m².
+const QUANTITY_SAMPLE: &str = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPERSON('unknown','unknown',$,$,$,$,$,$);
+#2=IFCORGANIZATION($,'Fluxion',$,$,$);
+#3=IFCPERSONANDORGANIZATION(#1,#2,$);
+#4=IFCAPPLICATION(#2,'0.0','fluxion','fluxion');
+#5=IFCOWNERHISTORY(#3,#4,.READWRITE.,.ADDED.,1735689600,$,$,1735689600);
+#10=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#11=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#12=IFCUNITASSIGNMENT((#10,#11));
+#13=IFCGEOMETRICREPRESENTATIONCONTEXT('3D','Model',3,1.0E-05,$,$,$);
+#14=IFCPROJECT('0Pr0jGu1D000000000000',#5,'TestProject',$,$,$,$,(#13),#12);
+#21=IFCBUILDINGSTOREY('0St0r0Gu1D000000000000',#5,'GroundFloor',$,$,$,$,$,.ELEMENT.,0.);
+#22=IFCBUILDINGSTOREY('0St0r1Gu1D000000000000',#5,'FirstFloor',$,$,$,$,$,.ELEMENT.,3.);
+#30=IFCSPACE('0Sp0AcGu1D0000000000000',#5,'SpaceA',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$);
+#31=IFCSPACE('0Sp0BcGu1D0000000000000',#5,'SpaceB',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$);
+#40=IFCQUANTITYAREA('GrossFloorArea',$,#11,12.5,$);
+#41=IFCQUANTITYAREA('NetFloorArea',$,#11,8.25,$);
+#42=IFCELEMENTQUANTITY('0Qt0Gu1D00000000000000',#5,'Qto_SpaceBaseQuantities',$,'BaseQuantities',(#40));
+#43=IFCELEMENTQUANTITY('0Qt1Gu1D00000000000000',#5,'Qto_SpaceBaseQuantities',$,'BaseQuantities',(#41));
+#44=IFCRELDEFINESBYPROPERTIES('0R3lP0Gu1D000000000000',#5,$,$,(#30),#42);
+#45=IFCRELDEFINESBYPROPERTIES('0R3lP1Gu1D000000000000',#5,$,$,(#31),#43);
+ENDSEC;
+END-ISO-10303-21;
+";
+
+#[test]
+fn declared_space_quantities_import_as_distinct_zone_areas() {
+    // Before issue #4877 every space imported with the hardcoded 24 m²
+    // default; the declared quantities must now win.
+    let model = IfcParser::from_str(QUANTITY_SAMPLE).expect("parses");
+    let schema = IfcToSchema::new().convert(&model).expect("converts");
+    let areas: Vec<f64> = schema.geometry.zones.iter().map(|z| z.floor_area).collect();
+    assert_eq!(areas.len(), 2, "one zone per IfcSpace");
+    assert!(
+        (areas[0] - 12.5).abs() < 1e-9,
+        "GrossFloorArea must be used verbatim, got {areas:?}"
+    );
+    assert!(
+        (areas[1] - 8.25).abs() < 1e-9,
+        "NetFloorArea must be used when no gross area is declared, got {areas:?}"
+    );
+    assert!(
+        !areas.iter().all(|area| (*area - 24.0).abs() < 1e-9),
+        "zone areas must not all be the 24 m² default, got {areas:?}"
+    );
+}
+
+#[test]
+fn two_storey_multi_space_file_reports_number_of_floors_two() {
+    // `number_of_floors` is the IfcBuildingStorey count (2), never the
+    // zone count (2 spaces here, but commercial.ifc below has 5).
+    let model = IfcParser::from_str(QUANTITY_SAMPLE).expect("parses");
+    let schema = IfcToSchema::new().convert(&model).expect("converts");
+    assert_eq!(model.storeys.len(), 2);
+    assert_eq!(schema.geometry.zones.len(), 2);
+    assert_eq!(
+        schema.geometry.number_of_floors, 2,
+        "number_of_floors must be the IfcBuildingStorey count"
+    );
+}
+
+#[test]
+fn commercial_fixture_reports_storey_count_not_zone_count() {
+    // commercial.ifc declares 2 storeys and 5 spaces — before the fix
+    // number_of_floors was the zone count (5).
+    let path = fixtures_dir().join("commercial.ifc");
+    let model = IfcParser::from_path(&path).expect("parses commercial.ifc");
+    let schema = import_ifc(&path).expect("imports commercial.ifc");
+    assert_eq!(model.storeys.len(), 2, "fixture declares 2 storeys");
+    assert_eq!(schema.geometry.zones.len(), 5, "fixture declares 5 spaces");
+    assert_eq!(
+        schema.geometry.number_of_floors, 2,
+        "number_of_floors must be the IfcBuildingStorey count (2), not the zone count (5)"
+    );
+}
+
+#[test]
+fn space_without_quantity_or_geometry_falls_back_to_labelled_default() {
+    // residential.ifc declares neither Qto_SpaceBaseQuantities nor a
+    // footprint polygon, so both zones fall back to the labelled 24 m²
+    // default — and the import metadata says so.
+    let path = fixtures_dir().join("residential.ifc");
+    let schema = import_ifc(&path).expect("imports residential.ifc");
+    assert_eq!(schema.geometry.zones.len(), 2);
+    for zone in &schema.geometry.zones {
+        assert!(
+            (zone.floor_area - 24.0).abs() < 1e-9,
+            "fallback floor area expected, got {}",
+            zone.floor_area
+        );
+    }
+    assert!(
+        schema.metadata.description.contains("fallback"),
+        "the fallback must be identifiable in the import metadata: {}",
+        schema.metadata.description
+    );
+}
+
+#[test]
+fn import_metadata_reports_dropped_storey_assignment() {
+    // SimulationSchemaV1 has no per-zone storey field, so the storey
+    // assignment must be reported as dropped (issue #4877).
+    let path = fixtures_dir().join("commercial.ifc");
+    let schema = import_ifc(&path).expect("imports commercial.ifc");
+    let description = schema.metadata.description.to_lowercase();
+    assert!(
+        description.contains("storey") && description.contains("dropped"),
+        "the dropped storey assignment must be reported: {}",
+        schema.metadata.description
+    );
+}

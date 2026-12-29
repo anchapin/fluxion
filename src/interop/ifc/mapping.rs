@@ -22,14 +22,39 @@
 //!   counts* and *material layering*.
 //! - HVAC, windows, doors, property sets — see issue #1343 scope.
 //!
-//! # Floor area heuristic
+//! # Floor area resolution (issue #4877)
 //!
-//! IFC4 stores zone geometry in `IfcSpace.Representation` (typically an
-//! extruded footprint polyline). Decoding the full extrusion is out of
-//! scope for the scaffold. Instead, when an `IfcSpace` carries no
-//! decoded footprint we fall back to the 6 m × 4 m default used by the
-//! shipped sample fixture (24 m²). Future follow-ups (#1121) can wire
-//! the real footprint polygon.
+//! A zone's floor area is resolved in this order:
+//!
+//! 1. **Declared quantity** — the space's `Qto_SpaceBaseQuantities`
+//!    (reached through `IfcRelDefinesByProperties` →
+//!    `IfcElementQuantity` → `IfcQuantityArea`). `GrossFloorArea` is
+//!    preferred over `NetFloorArea`: gross area includes internal
+//!    partitions and circulation, so it is the closer match for the
+//!    footprint a thermal zone actually occupies, while net area
+//!    excludes them. Quantity values carry their own area unit
+//!    context, so they are **never** scaled by the file's length-unit
+//!    factor (that factor applies to lengths, not to the declared
+//!    area measures).
+//! 2. **Footprint geometry** — the extruded `IfcRectangleProfileDef`
+//!    footprint of `IfcSpace.Representation`, decoded by
+//!    [`super::geometry::extract_space_floor_area`] (metres, after the
+//!    file's length unit is applied).
+//! 3. **Fallback** — the *labelled* 24 m² default
+//!    ([`super::geometry::FALLBACK_ZONE_FLOOR_AREA_M2`]), used only when
+//!    the file declares neither a quantity nor a decodable footprint.
+//!    It is never presented as a measurement: the import metadata
+//!    description reports how many zones fell back to it.
+//!
+//! # Storey handling (issue #4877)
+//!
+//! `SimulationSchemaV1` carries no per-zone storey field, so the
+//! storey assignment resolved from `IfcRelAggregates` /
+//! `IfcRelContainedInSpatialStructure` is **dropped** — and reported
+//! as dropped in the import metadata description. The storey *count*
+//! survives: `geometry.number_of_floors` is the number of
+//! `IfcBuildingStorey` entities in the source model (1 when the file
+//! declares none) — never the zone count.
 //!
 //! # Construction provenance and interior walls (issue #4879)
 //!
@@ -50,6 +75,7 @@
 //!   inherit the envelope construction. The import metadata records how
 //!   many walls were affected and which limitation applies.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -61,11 +87,9 @@ use crate::interop::gbxml::{export_gbxml, import_gbxml};
 use crate::sim::construction::ConstructionLayer;
 
 use super::error::IfcError;
+use super::geometry::{resolve_space_floor_area, FloorAreaSource, FALLBACK_ZONE_FLOOR_AREA_M2};
 use super::parser::{IfcModel, IfcSpace, MaterialLayerSpec};
 
-/// Default floor area for `IfcSpace` when the footprint polygon cannot
-/// be resolved. Matches the sample fixture (6 m × 4 m = 24 m²).
-const DEFAULT_ZONE_FLOOR_AREA_M2: f64 = 24.0;
 /// Default zone height when no per-space extrusion height is available.
 const DEFAULT_ZONE_HEIGHT_M: f64 = 2.7;
 
@@ -109,8 +133,17 @@ impl IfcToSchema {
             ));
         }
 
-        let zones = model.spaces.iter().map(build_zone_geometry).collect();
-        let geometry = build_geometry(zones);
+        // Zone floor areas are resolved per space (issue #4877): declared
+        // `Qto_SpaceBaseQuantities` first, footprint geometry second, the
+        // labelled 24 m² fallback last.
+        let mut zones: Vec<ZoneGeometry> = Vec::with_capacity(model.spaces.len());
+        let mut area_sources: HashMap<FloorAreaSource, usize> = HashMap::new();
+        for space in &model.spaces {
+            let (zone, source) = build_zone_geometry(model, space);
+            *area_sources.entry(source).or_insert(0) += 1;
+            zones.push(zone);
+        }
+        let geometry = build_geometry(zones, number_of_floors(model));
 
         let wall_constructions = resolve_wall_constructions(model);
         let roof_construction = resolve_roof_construction(model);
@@ -172,6 +205,16 @@ impl IfcToSchema {
             }
         }
 
+        // Issue #4877 — record how the zone floor areas were resolved
+        // and what happened to the per-zone storey assignment, so a
+        // fallback area is never presented as a measurement and the
+        // dropped assignment never disappears silently.
+        description.push_str(&format!(
+            " {}",
+            describe_area_sources(&area_sources)
+        ));
+        description.push_str(&describe_storey_handling(model));
+
         let constructions = ConstructionSet {
             wall: wall_constructions.exterior,
             roof: roof_construction,
@@ -223,22 +266,42 @@ pub fn import_ifc_with_limits(
 // Helper functions
 // ---------------------------------------------------------------------------
 
-fn build_zone_geometry(space: &IfcSpace) -> ZoneGeometry {
-    let _ = space; // Future: decode footprint polygon from `Representation`.
-    ZoneGeometry {
+/// Build the [`ZoneGeometry`] for one `IfcSpace`.
+///
+/// The floor area is resolved by [`resolve_space_floor_area`] (declared
+/// `Qto_SpaceBaseQuantities` → footprint geometry → labelled 24 m²
+/// fallback); the returned [`FloorAreaSource`] is reported in the import
+/// metadata description so a fallback is never presented as a measured
+/// area.
+fn build_zone_geometry(model: &IfcModel, space: &IfcSpace) -> (ZoneGeometry, FloorAreaSource) {
+    let (floor_area, source) = resolve_space_floor_area(model, space);
+    // Per-space extrusion heights are not decoded by the mapper yet
+    // (issue #1121), so the default zone height is kept and the volume
+    // follows the resolved floor area.
+    let height = DEFAULT_ZONE_HEIGHT_M;
+    let zone = ZoneGeometry {
         // Issue #4880 — prefer the human-readable `IfcSpace.LongName`;
         // fall back to `IfcSpace.Name` (the room number) when absent.
         name: space.display_name().to_string(),
-        floor_area: DEFAULT_ZONE_FLOOR_AREA_M2,
-        volume: DEFAULT_ZONE_FLOOR_AREA_M2 * DEFAULT_ZONE_HEIGHT_M,
-        height: DEFAULT_ZONE_HEIGHT_M,
-    }
+        floor_area,
+        volume: floor_area * height,
+        height,
+    };
+    (zone, source)
 }
 
-fn build_geometry(zones: Vec<ZoneGeometry>) -> Geometry {
+/// Number of floors of the imported model.
+///
+/// This is the count of `IfcBuildingStorey` entities in the source file
+/// (issue #4877) — *not* the zone count. Files that declare no storey
+/// fall back to 1 (a single-storey model).
+fn number_of_floors(model: &IfcModel) -> usize {
+    model.storeys.len().max(1)
+}
+
+fn build_geometry(zones: Vec<ZoneGeometry>, number_of_floors: usize) -> Geometry {
     let total_floor_area: f64 = zones.iter().map(|z| z.floor_area).sum();
     let total_volume: f64 = zones.iter().map(|z| z.volume).sum();
-    let number_of_floors = zones.len().max(1);
     let floor_height = if total_floor_area > 0.0 {
         total_volume / total_floor_area
     } else {
@@ -252,6 +315,96 @@ fn build_geometry(zones: Vec<ZoneGeometry>) -> Geometry {
         floor_height,
         surfaces: Vec::new(),
     }
+}
+
+/// Describe how the zone floor areas were resolved (issue #4877).
+///
+/// The counts make the 24 m² fallback identifiable: a zone that fell
+/// back is counted here, never silently presented as a measured area.
+fn describe_area_sources(sources: &HashMap<FloorAreaSource, usize>) -> String {
+    let count = |source: FloorAreaSource| sources.get(&source).copied().unwrap_or(0);
+    format!(
+        "Zone floor areas: {} from Qto_SpaceBaseQuantities (GrossFloorArea), \
+         {} from Qto_SpaceBaseQuantities (NetFloorArea), {} from footprint geometry, \
+         {} from the {FALLBACK_ZONE_FLOOR_AREA_M2} m² fallback \
+         (no declared quantity and no decodable footprint).",
+        count(FloorAreaSource::GrossFloorAreaQuantity),
+        count(FloorAreaSource::NetFloorAreaQuantity),
+        count(FloorAreaSource::Footprint),
+        count(FloorAreaSource::Fallback),
+    )
+}
+
+/// Describe what happened to the per-zone storey assignment (issue #4877).
+///
+/// `SimulationSchemaV1` has no per-zone storey field, so the assignment
+/// is dropped — this sentence reports that explicitly instead of
+/// letting it disappear silently.
+fn describe_storey_handling(model: &IfcModel) -> String {
+    let storey_count = model.storeys.len();
+    let assigned = resolve_storey_assignment(model);
+    let spaces_with_storey = model
+        .spaces
+        .iter()
+        .filter(|space| assigned.contains_key(&space.id))
+        .count();
+    if storey_count == 0 {
+        return " Storey: the source model declares no IfcBuildingStorey; \
+             number_of_floors = 1 (single-storey fallback). \
+             Per-zone storey assignment was dropped (SimulationSchemaV1 carries no storey field)."
+            .to_string();
+    }
+    format!(
+        " Storey: {spaces_with_storey} of {} space(s) are assigned to {storey_count} \
+         IfcBuildingStorey level(s) in the source model; the per-zone storey assignment \
+         was dropped (SimulationSchemaV1 carries no storey field). \
+         number_of_floors = {storey_count} (IfcBuildingStorey count).",
+        model.spaces.len(),
+    )
+}
+
+/// Resolve which storey each space belongs to (issue #4877).
+///
+/// Walks `IfcRelAggregates` (storey → spaces) and
+/// `IfcRelContainedInSpatialStructure` (storey → spaces) and returns a
+/// map from space id to storey name.
+fn resolve_storey_assignment(model: &IfcModel) -> HashMap<u64, String> {
+    let storey_names: HashMap<u64, &str> = model
+        .storeys
+        .iter()
+        .map(|storey| (storey.id, storey.name.as_str()))
+        .collect();
+    let mut assignment: HashMap<u64, String> = HashMap::new();
+    for entity in model.entities.values() {
+        let (relating_id, related_ids) = match entity.name.as_str() {
+            // IfcRelAggregates(GlobalId, OwnerHistory, Name, Description,
+            //                   RelatingObject, RelatedObjects)
+            "IFCRELAGGREGATES" => (
+                super::parser::extract_nth_ref(&entity.args, 4),
+                super::parser::extract_nth_ref_list(&entity.args, 5),
+            ),
+            // IfcRelContainedInSpatialStructure(GlobalId, OwnerHistory,
+            //                   Name, Description, RelatedElements,
+            //                   RelatingStructure)
+            "IFCRELCONTAINEDINSPATIALSTRUCTURE" => (
+                super::parser::extract_nth_ref(&entity.args, 5),
+                super::parser::extract_nth_ref_list(&entity.args, 4),
+            ),
+            _ => continue,
+        };
+        let (Some(relating_id), Some(related_ids)) = (relating_id, related_ids) else {
+            continue;
+        };
+        let Some(storey_name) = storey_names.get(&relating_id) else {
+            continue;
+        };
+        for space_id in related_ids {
+            assignment
+                .entry(space_id)
+                .or_insert_with(|| (*storey_name).to_string());
+        }
+    }
+    assignment
 }
 
 /// Wall construction resolution result (issue #4879).
@@ -911,6 +1064,160 @@ END-ISO-10303-21;
         assert!(
             !json.contains("is_placeholder"),
             "constructions that come from the file must not change the wire shape: {json}"
+        );
+    }
+    // -----------------------------------------------------------------
+    // Issue #4877 — floor areas and storey counts.
+    // -----------------------------------------------------------------
+
+    /// Two `IfcBuildingStorey` levels and three spaces. SpaceA declares
+    /// a `GrossFloorArea` of 12.5 m², SpaceB declares only a
+    /// `NetFloorArea` of 8.25 m², SpaceC declares neither a quantity
+    /// nor a footprint polygon (so it falls back to the labelled 24 m²
+    /// default).
+    const QUANTITY_SAMPLE: &str = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPERSON('unknown','unknown',$,$,$,$,$,$);
+#2=IFCORGANIZATION($,'Fluxion',$,$,$);
+#3=IFCPERSONANDORGANIZATION(#1,#2,$);
+#4=IFCAPPLICATION(#2,'0.0','fluxion','fluxion');
+#5=IFCOWNERHISTORY(#3,#4,.READWRITE.,.ADDED.,1735689600,$,$,1735689600);
+#10=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#11=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#12=IFCUNITASSIGNMENT((#10,#11));
+#13=IFCGEOMETRICREPRESENTATIONCONTEXT('3D','Model',3,1.0E-05,$,$,$);
+#14=IFCPROJECT('0Pr0jGu1D000000000000',#5,'TestProject',$,$,$,$,(#13),#12);
+#20=IFCBUILDING('0Bu1ldGu1D000000000000',#5,'Building',$,$,$,$,$,.ELEMENT.,$,$,$);
+#21=IFCBUILDINGSTOREY('0St0r0Gu1D000000000000',#5,'GroundFloor',$,$,$,$,$,.ELEMENT.,0.);
+#22=IFCBUILDINGSTOREY('0St0r1Gu1D000000000000',#5,'FirstFloor',$,$,$,$,$,.ELEMENT.,3.);
+#30=IFCSPACE('0Sp0AcGu1D0000000000000',#5,'SpaceA',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$);
+#31=IFCSPACE('0Sp0BcGu1D0000000000000',#5,'SpaceB',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$);
+#32=IFCSPACE('0Sp0CcGu1D0000000000000',#5,'SpaceC',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$);
+#33=IFCRELAGGREGATES('0R3l0Gu1D00000000000000',#5,$,$,#21,(#30,#31));
+#34=IFCRELAGGREGATES('0R3l1Gu1D00000000000000',#5,$,$,#22,(#32));
+#40=IFCQUANTITYAREA('GrossFloorArea',$,#11,12.5,$);
+#41=IFCQUANTITYAREA('NetFloorArea',$,#11,8.25,$);
+#42=IFCELEMENTQUANTITY('0Qt0Gu1D00000000000000',#5,'Qto_SpaceBaseQuantities',$,'BaseQuantities',(#40));
+#43=IFCELEMENTQUANTITY('0Qt1Gu1D00000000000000',#5,'Qto_SpaceBaseQuantities',$,'BaseQuantities',(#41));
+#44=IFCRELDEFINESBYPROPERTIES('0R3lP0Gu1D000000000000',#5,$,$,(#30),#42);
+#45=IFCRELDEFINESBYPROPERTIES('0R3lP1Gu1D000000000000',#5,$,$,(#31),#43);
+ENDSEC;
+END-ISO-10303-21;
+";
+
+    /// One space whose footprint is a 5 m × 3 m rectangle (15 m²) and
+    /// which declares no quantity at all.
+    const FOOTPRINT_SAMPLE: &str = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPERSON('unknown','unknown',$,$,$,$,$,$);
+#2=IFCORGANIZATION($,'Fluxion',$,$,$);
+#3=IFCPERSONANDORGANIZATION(#1,#2,$);
+#4=IFCAPPLICATION(#2,'0.0','fluxion','fluxion');
+#5=IFCOWNERHISTORY(#3,#4,.READWRITE.,.ADDED.,1735689600,$,$,1735689600);
+#10=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#11=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#12=IFCUNITASSIGNMENT((#10,#11));
+#13=IFCGEOMETRICREPRESENTATIONCONTEXT('3D','Model',3,1.0E-05,$,$,$);
+#14=IFCPROJECT('0Pr0jGu1D000000000000',#5,'TestProject',$,$,$,$,(#13),#12);
+#30=IFCSPACE('0Sp0Fu1D00000000000000',#5,'SpaceF',$,$,$,#40,$,.ELEMENT.,.INTERNAL.,$);
+#40=IFCPRODUCTDEFINITIONSHAPE($,'Zone geometry',(#41));
+#41=IFCSHAPEREPRESENTATION(#13,'Body','AdvancedBody',(),(#42));
+#42=IFCEXTRUDEDAREASOLID(#43,$,3.0,0.);
+#43=IFCRECTANGLEPROFILEDEF(.AREA.,$,5.0,3.0,0.);
+ENDSEC;
+END-ISO-10303-21;
+";
+
+    #[test]
+    fn declared_space_quantities_give_distinct_zone_areas() {
+        let model = IfcParser::from_str(QUANTITY_SAMPLE).expect("parses");
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+        let areas: Vec<f64> = schema.geometry.zones.iter().map(|z| z.floor_area).collect();
+        assert_eq!(areas.len(), 3, "one zone per IfcSpace");
+        assert!(
+            (areas[0] - 12.5).abs() < 1e-9,
+            "GrossFloorArea must be used verbatim, got {areas:?}"
+        );
+        assert!(
+            (areas[1] - 8.25).abs() < 1e-9,
+            "NetFloorArea is used when no gross area is declared, got {areas:?}"
+        );
+        assert!(
+            (areas[2] - 24.0).abs() < 1e-9,
+            "a space with neither quantity nor geometry falls back to the labelled 24 m² default, got {areas:?}"
+        );
+        assert!(
+            !areas.iter().all(|area| (*area - 24.0).abs() < 1e-9),
+            "zone areas must not all be the 24 m² default, got {areas:?}"
+        );
+        assert!(
+            (schema.geometry.total_floor_area - (12.5 + 8.25 + 24.0)).abs() < 1e-9,
+            "total floor area must be the sum of the resolved zone areas"
+        );
+    }
+
+    #[test]
+    fn footprint_geometry_is_used_when_no_quantity_is_declared() {
+        let model = IfcParser::from_str(FOOTPRINT_SAMPLE).expect("parses");
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+        assert_eq!(schema.geometry.zones.len(), 1);
+        let area = schema.geometry.zones[0].floor_area;
+        assert!(
+            (area - 15.0).abs() < 1e-9,
+            "the 5 m × 3 m footprint must win over the 24 m² fallback, got {area}"
+        );
+    }
+
+    #[test]
+    fn number_of_floors_counts_ifcbuildingstorey_entities() {
+        let model = IfcParser::from_str(QUANTITY_SAMPLE).expect("parses");
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+        assert_eq!(model.storeys.len(), 2);
+        assert_eq!(schema.geometry.zones.len(), 3);
+        assert_eq!(
+            schema.geometry.number_of_floors, 2,
+            "number_of_floors must be the IfcBuildingStorey count (2), not the zone count (3)"
+        );
+    }
+
+    #[test]
+    fn number_of_floors_falls_back_to_one_when_no_storey_is_declared() {
+        let model = IfcParser::from_str(SAMPLE).expect("parses");
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+        assert!(
+            model.storeys.is_empty(),
+            "SAMPLE declares no IfcBuildingStorey"
+        );
+        assert_eq!(schema.geometry.number_of_floors, 1);
+    }
+
+    #[test]
+    fn metadata_reports_area_sources_and_dropped_storey() {
+        let model = IfcParser::from_str(QUANTITY_SAMPLE).expect("parses");
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+        let description = schema.metadata.description.to_lowercase();
+        assert!(
+            description.contains("qto_spacebasequantities"),
+            "the description must name the quantity source: {}",
+            schema.metadata.description
+        );
+        assert!(
+            description.contains("fallback"),
+            "the description must identify the fallback: {}",
+            schema.metadata.description
+        );
+        assert!(
+            description.contains("storey") && description.contains("dropped"),
+            "the description must report the dropped storey assignment: {}",
+            schema.metadata.description
         );
     }
 }
