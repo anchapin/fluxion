@@ -3,8 +3,11 @@
 The AST inventory scan (``scripts/generate_test_inventory.py``) must be
 a pure function of the *tracked* tree: untracked scratch ``.rs`` files
 (e.g. agent ``.planning/worktrees/`` copies inside the repo) must not
-shift the enumeration, and a clean checkout of HEAD must reproduce the
-committed ``tests/test_inventory.json`` snapshot.
+shift the enumeration, and a fresh worktree of HEAD must scan
+identically to the live tree. (Before Issue #4910 this compared
+against the committed ``tests/test_inventory.json`` snapshot; the
+inventory is no longer committed, so reproducibility is checked
+worktree-to-tree instead.)
 
 Layout mirrors the ``load_script`` + ``tmp_path`` hermetic pattern from
 ``test_check_test_inventory_drift.py``: the generator computes
@@ -14,7 +17,6 @@ synthetic git repo before invoking the scan.
 
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -176,32 +178,30 @@ def test_falls_back_to_ondisk_walk_without_git(
     assert inventory["totals"]["lib_tests_root"] == 2
 
 
-def test_clean_checkout_scan_matches_committed_snapshot(
-    generator, monkeypatch: pytest.MonkeyPatch
+def test_fresh_worktree_scan_matches_live_scan(
+    generator, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """A clean checkout of HEAD reproduces the committed snapshot.
+    """A fresh worktree of HEAD scans identically to the live tree.
 
-    Compares the fresh AST scan against ``HEAD:tests/test_inventory.json``
-    (read from git, so the drift gate's rewrite side-effect cannot make
-    this vacuous). Only ``totals``/``by_crate`` are compared —
-    ``generated_at``/``repo_root`` are intentionally volatile.
+    Replaces the pre-#4910 comparison against the committed
+    ``tests/test_inventory.json`` snapshot (the inventory is no
+    longer committed): the scan must be a pure function of the
+    tracked tree, so scanning a pristine worktree of the same
+    commit must reproduce the live scan exactly. Only
+    ``totals``/``by_crate`` are compared; ``generated_at`` and
+    ``repo_root`` are intentionally volatile.
     """
-    proc = subprocess.run(
-        ["git", "show", "HEAD:tests/test_inventory.json"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
+    worktree = tmp_path / "head-worktree"
+    _git(REPO_ROOT, "worktree", "add", "--detach", str(worktree), "HEAD")
+    try:
+        monkeypatch.setattr(generator, "REPO_ROOT", REPO_ROOT)
+        live = generator.scan_source_inventory(["fluxion-tauri"])
+        monkeypatch.setattr(generator, "REPO_ROOT", worktree)
+        fresh = generator.scan_source_inventory(["fluxion-tauri"])
+    finally:
+        _git(REPO_ROOT, "worktree", "remove", "--force", str(worktree))
+    assert fresh["totals"] == live["totals"], (
+        "fresh worktree scan diverged from the live scan "
+        f"(live={live['totals']}, fresh={fresh['totals']})"
     )
-    assert proc.returncode == 0, "could not read HEAD:tests/test_inventory.json"
-    committed = json.loads(proc.stdout)
-    if (committed.get("verify") or {}).get("matched"):
-        pytest.skip("committed snapshot is cargo-verified; AST self-check N/A")
-
-    monkeypatch.setattr(generator, "REPO_ROOT", REPO_ROOT)
-    live = generator.scan_source_inventory(["fluxion-tauri"])
-    assert live["totals"] == committed["totals"], (
-        "fresh AST scan diverged from the committed tests/test_inventory.json "
-        f"(live={live['totals']}, committed={committed['totals']})"
-    )
-    assert live["by_crate"] == committed["by_crate"]
+    assert fresh["by_crate"] == live["by_crate"]

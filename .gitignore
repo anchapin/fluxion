@@ -114,6 +114,10 @@ cobertura.xml
 /runs/
 tests/energyplus_data/
 
+# Generated test inventory (Issue #4910): produced on demand by
+# scripts/generate_test_inventory.py; never committed.
+tests/test_inventory.json
+
 # Generated tool scripts (not source)
 tools/create_case_900_osm.rb
 tools/create_case_900_with_mcp.py

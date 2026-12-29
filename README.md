@@ -197,8 +197,9 @@ Update the version number in both configuration files:
 Ensure all physics and integration tests pass before proceeding:
 ```bash
 # Run the full workspace suite (canonical — bare `cargo test` runs the ROOT crate only:
-# `default-members = ["."]` silently skips 4,916 sibling-crate tests while reporting green;
-# that count = `workspace_tests` − `lib_tests_root` per `tests/test_inventory.json::totals`)
+# `default-members = ["."]` silently skips the sibling-crate tests while reporting green;
+# the skipped count is `workspace_tests` minus `lib_tests_root` in the inventory
+# produced by `python3 scripts/generate_test_inventory.py`)
 cargo test --workspace --exclude fluxion-tauri --no-fail-fast
 
 # List the ASHRAE 140 validation binaries (the suite spans multiple `--test` binaries)

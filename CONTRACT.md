@@ -21,10 +21,15 @@ a line whose source disappears is stale and must be repaired.
   proceed. (Standing directive, Alex, 2026-10-25)
 - `SCORECARD.md` is generated — never hand-edit it; regenerate with
   `python3 scripts/generate_scorecard.py`. (AGENTS.md)
-- Adding/removing tests obliges: regenerate
-  `tests/test_inventory.json`, refresh AGENTS.md count citations,
-  bump grown ratchets in `scripts/check_test_inventory_drift.py`
-  with a dated comment. (AGENTS.md §Issue #3442)
+- Test counts must not silently decrease: the drift gate
+  (`scripts/check_test_inventory_drift.py`) compares the live
+  counts against the PR merge-base and fails a lib or workspace
+  decrease that carries no override (a `Test-count override:`
+  line in the PR body, or `--allow-decrease` locally). Test
+  counts are not pinned anywhere in the repo, and
+  `tests/test_inventory.json` is a generated, uncommitted
+  artifact. (AGENTS.md §Issue #3442; base-relative since
+  Issue #4910)
 - `fluxion-core` is a dependency-light leaf: it must not import
   root `sim`, `physics`, `ai`, or `validation` modules; keep
   `src/sim/assembly.rs` and `src/sim/multi_node_thermal.rs` as
@@ -37,8 +42,9 @@ a line whose source disappears is stale and must be repaired.
 - Physics-related change: full validation suite run; any change:
   at minimum the affected cases before/after. (RULES.md,
   Safety Boundaries: Validation)
-- Generated files (scorecard, test inventory, topology diagrams)
-  regenerated from a clean state in the same PR, never mid-rebase.
+- Generated files (scorecard, topology diagrams) regenerated
+  from a clean state in the same PR, never mid-rebase. The test
+  inventory is generated on demand and never committed.
   (AGENTS.md, topology + inventory notes)
 
 ## Verify with
