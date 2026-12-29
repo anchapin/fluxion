@@ -8,8 +8,11 @@
 //! | IFC entity                                  | SimulationSchema target                   |
 //! |---------------------------------------------|-------------------------------------------|
 //! | `IfcSpace`                                  | [`ZoneGeometry`] (default 24 m² floor area if footprint can't be resolved) |
-//! | `IfcWall` / `IfcSlab` / `IfcRoof`           | [`SurfaceConstruction`] (one shared wall/roof/floor construction per category) |
+//! | `IfcWall` (envelope)                        | [`ConstructionSet::wall`] — the first wall with a material association that is not labelled as an interior partition |
+//! | `IfcWall` (interior partition, or no material association) | [`ConstructionSet::interzone`] — never the envelope construction (issue #4879) |
+//! | `IfcSlab` (`.FLOOR.`) / `IfcRoof`           | [`ConstructionSet::floor`] / [`ConstructionSet::roof`] |
 //! | `IfcMaterialLayer` via `IfcMaterialLayerSetUsage` → `IfcMaterialLayerSet` → `IfcRelAssociatesMaterial` | Material layers of the matching [`SurfaceConstruction`] (one layer per `IfcMaterialLayer`) |
+//! | *(no material association in the file)*     | placeholder construction, flagged [`SurfaceConstruction::is_placeholder`] (issue #4879) |
 //!
 //! # Out of scope
 //!
@@ -27,6 +30,25 @@
 //! decoded footprint we fall back to the 6 m × 4 m default used by the
 //! shipped sample fixture (24 m²). Future follow-ups (#1121) can wire
 //! the real footprint polygon.
+//!
+//! # Construction provenance and interior walls (issue #4879)
+//!
+//! Two importer behaviours are made explicit instead of silent:
+//!
+//! - **Placeholder constructions.** When a wall / roof / floor has no
+//!   material association in the file, the mapper substitutes a
+//!   placeholder assembly. The placeholder is flagged
+//!   [`SurfaceConstruction::is_placeholder`] and named
+//!   `"<Surface> (placeholder - no material association in file)"`, so a
+//!   downstream consumer can tell a placeholder apart from file data.
+//! - **Interior walls.** The envelope construction is built from the
+//!   first wall that carries a material association and is not labelled
+//!   as an interior partition. Walls labelled as partitions and walls
+//!   with no material association are represented by
+//!   [`ConstructionSet::interzone`] — from file data when the file
+//!   provides it, otherwise from a flagged placeholder. They never
+//!   inherit the envelope construction. The import metadata records how
+//!   many walls were affected and which limitation applies.
 
 use std::fs;
 use std::path::Path;
@@ -75,6 +97,11 @@ impl IfcToSchema {
     ///   the material name and the recorded thickness. Default
     ///   conductivity / density / specific heat are used since the
     ///   scaffold does not consume property sets.
+    /// - A surface with no material association yields a placeholder
+    ///   construction flagged [`SurfaceConstruction::is_placeholder`]
+    ///   (issue #4879); walls without material data are represented by
+    ///   [`ConstructionSet::interzone`] and never inherit the envelope
+    ///   construction.
     pub fn convert(&self, model: &IfcModel) -> Result<SimulationSchemaV1, IfcError> {
         if model.spaces.is_empty() {
             return Err(IfcError::conversion_error(
@@ -85,26 +112,76 @@ impl IfcToSchema {
         let zones = model.spaces.iter().map(build_zone_geometry).collect();
         let geometry = build_geometry(zones);
 
-        let wall_construction = resolve_wall_construction(model);
+        let wall_constructions = resolve_wall_constructions(model);
         let roof_construction = resolve_roof_construction(model);
         let floor_construction = resolve_floor_construction(model);
 
+        // Issue #4879 — record the provenance of the imported
+        // constructions in the import metadata so a consumer can tell a
+        // placeholder from file data even without reading the flag.
+        let mut description = format!(
+            "Imported from IFC4 STEP file. {} wall(s), {} slab(s), {} roof(s), {} space(s).",
+            model.walls.len(),
+            model.slabs.len(),
+            model.roofs.len(),
+            model.spaces.len()
+        );
+        let placeholder_count = [
+            wall_constructions.exterior.is_placeholder,
+            roof_construction.is_placeholder,
+            floor_construction.is_placeholder,
+            wall_constructions
+                .interzone
+                .as_ref()
+                .is_some_and(|c| c.is_placeholder),
+        ]
+        .iter()
+        .filter(|flag| **flag)
+        .count();
+        if placeholder_count > 0 {
+            description.push_str(&format!(
+                " {placeholder_count} construction(s) are placeholder defaults because the file carried no material association for them; they are flagged `is_placeholder`."
+            ));
+        }
+        if wall_constructions.interior_walls > 0 {
+            description.push_str(&format!(
+                " {} wall(s) are labelled as interior partitions and are mapped to the interzone construction.",
+                wall_constructions.interior_walls
+            ));
+        }
+        if wall_constructions.unassociated_walls > 0 {
+            match wall_constructions.interzone.as_ref() {
+                Some(c) if c.is_placeholder => {
+                    description.push_str(&format!(
+                        " {} wall(s) had no material association; they are represented by the interzone construction, which is a placeholder because the file carries no layer data for them. The file does not say whether those walls are interior, so this is an approximation.",
+                        wall_constructions.unassociated_walls
+                    ));
+                }
+                Some(_) => {
+                    description.push_str(&format!(
+                        " {} wall(s) had no material association; they are represented by the interzone construction built from the file's interior partition data instead of the envelope construction.",
+                        wall_constructions.unassociated_walls
+                    ));
+                }
+                None => {
+                    description.push_str(&format!(
+                        " {} wall(s) had no material association and no wall carried material data, so no envelope/interior split could be made.",
+                        wall_constructions.unassociated_walls
+                    ));
+                }
+            }
+        }
+
         let constructions = ConstructionSet {
-            wall: wall_construction,
+            wall: wall_constructions.exterior,
             roof: roof_construction,
             floor: floor_construction,
-            interzone: None,
+            interzone: wall_constructions.interzone,
         };
 
         let metadata = SchemaMetadata {
             name: "IFC4 STEP Import".to_string(),
-            description: format!(
-                "Imported from IFC4 STEP file. {} wall(s), {} slab(s), {} roof(s), {} space(s).",
-                model.walls.len(),
-                model.slabs.len(),
-                model.roofs.len(),
-                model.spaces.len()
-            ),
+            description,
             author: None,
             created_at: Some(chrono::Utc::now().format("%Y-%m-%d").to_string()),
             schema_version: crate::api::schema::SchemaVersion::V1,
@@ -177,30 +254,147 @@ fn build_geometry(zones: Vec<ZoneGeometry>) -> Geometry {
     }
 }
 
-/// Resolve the wall [`SurfaceConstruction`] from the first wall that
-/// carries a material association.
-fn resolve_wall_construction(model: &IfcModel) -> SurfaceConstruction {
+/// Wall construction resolution result (issue #4879).
+///
+/// The envelope construction and the interior construction are kept
+/// apart so that walls without material data never inherit the
+/// envelope assembly.
+#[derive(Debug, Clone)]
+struct WallConstructions {
+    /// Construction for the building envelope (exterior) walls.
+    exterior: SurfaceConstruction,
+    /// Construction for the interior walls — the partitions the file
+    /// distinguishes from the envelope. `None` when the file makes no
+    /// such distinction (every wall carries the same kind of data).
+    interzone: Option<SurfaceConstruction>,
+    /// Number of walls that carried no material association.
+    unassociated_walls: usize,
+    /// Number of walls whose label marks an interior partition.
+    interior_walls: usize,
+}
+
+/// Resolve the wall constructions of a model (issue #4879).
+///
+/// The walls are split into
+///
+/// * the **envelope** — the first wall that carries a material
+///   association and is not labelled as an interior partition, and
+/// * the **interior group** — walls labelled as partitions plus walls
+///   with no material association at all.
+///
+/// The interior group never inherits the envelope construction: it gets
+/// its own [`ConstructionSet::interzone`] construction, built from file
+/// data when the file provides it and from a flagged placeholder
+/// otherwise. When the file makes no distinction (no partition label and
+/// no mix of associated and unassociated walls) the interior group is
+/// empty and `interzone` stays `None`.
+fn resolve_wall_constructions(model: &IfcModel) -> WallConstructions {
+    let mut envelope: Option<SurfaceConstruction> = None;
+    let mut interior_from_file: Option<SurfaceConstruction> = None;
+    let mut walls_with_data = 0usize;
+    let mut unassociated_walls = 0usize;
+    let mut interior_walls = 0usize;
+
     for wall in &model.walls {
-        if let Some(c) = resolve_construction_for_product(model, wall.id, "Wall") {
-            return c;
+        // An association that resolves to zero layers carries no usable
+        // data either, so it is treated like a missing association.
+        let construction = resolve_construction_for_product(model, wall.id, "Wall")
+            .filter(|c| !c.layers.is_empty());
+        let labelled_interior = is_interior_wall_label(&wall.name);
+        match construction {
+            Some(construction) => {
+                walls_with_data += 1;
+                if labelled_interior {
+                    interior_walls += 1;
+                    if interior_from_file.is_none() {
+                        interior_from_file = Some(construction);
+                    }
+                } else if envelope.is_none() {
+                    envelope = Some(construction);
+                }
+            }
+            None => {
+                unassociated_walls += 1;
+                if labelled_interior {
+                    interior_walls += 1;
+                }
+            }
         }
     }
-    SurfaceConstruction::default()
+
+    // The envelope falls back to a flagged placeholder when the file
+    // carries no layer data for it.
+    let exterior = envelope.unwrap_or_else(|| placeholder_construction("Wall"));
+
+    // The interior group exists when the file distinguishes it: either a
+    // wall is labelled as a partition, or some walls carry material data
+    // while others do not.
+    let interior_group = interior_walls > 0 || (unassociated_walls > 0 && walls_with_data > 0);
+    let interzone = if interior_group {
+        Some(interior_from_file.unwrap_or_else(|| placeholder_construction("Interior Wall")))
+    } else {
+        None
+    };
+
+    WallConstructions {
+        exterior,
+        interzone,
+        unassociated_walls,
+        interior_walls,
+    }
+}
+
+/// Does the wall label mark an interior partition?
+///
+/// The IFC scaffold decodes `IfcWall.Name` but not `IfcWallType` (the
+/// parser keeps every non-typed entity generically), so the label is the
+/// only signal available for telling an interior partition from an
+/// envelope wall. Matching is done on label tokens so that names such
+/// as `"CurtainWall-GF-South"` stay on the envelope side.
+fn is_interior_wall_label(name: &str) -> bool {
+    const INTERIOR_TOKENS: [&str; 4] = ["interior", "internal", "partition", "party"];
+    name.split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(|token| token.to_ascii_lowercase())
+        .any(|token| INTERIOR_TOKENS.contains(&token.as_str()))
+}
+
+/// Build a clearly-marked placeholder construction (issue #4879).
+///
+/// The layers are the schema's generic default assembly, kept so the
+/// imported model stays runnable; the [`SurfaceConstruction::is_placeholder`]
+/// flag and the explicit name tell consumers that no layer data came
+/// from the file.
+fn placeholder_construction(label: &str) -> SurfaceConstruction {
+    SurfaceConstruction {
+        name: format!("{label} (placeholder - no material association in file)"),
+        layers: SurfaceConstruction::default().layers,
+        window: None,
+        is_placeholder: true,
+    }
 }
 
 /// Resolve the roof [`SurfaceConstruction`] from the first roof that
 /// carries a material association.
+///
+/// When no roof carries one, a flagged placeholder is returned instead of
+/// a silent default (issue #4879).
 fn resolve_roof_construction(model: &IfcModel) -> SurfaceConstruction {
     for roof in &model.roofs {
-        if let Some(c) = resolve_construction_for_product(model, roof.id, "Roof") {
+        if let Some(c) = resolve_construction_for_product(model, roof.id, "Roof")
+            .filter(|c| !c.layers.is_empty())
+        {
             return c;
         }
     }
-    SurfaceConstruction::default()
+    placeholder_construction("Roof")
 }
 
 /// Resolve the floor [`SurfaceConstruction`] from the first slab of
 /// type `.FLOOR.` that carries a material association.
+///
+/// When no slab carries one, a flagged placeholder is returned instead of
+/// a silent default (issue #4879).
 fn resolve_floor_construction(model: &IfcModel) -> SurfaceConstruction {
     for slab in &model.slabs {
         // The scaffold treats every slab as a floor candidate. If a
@@ -208,11 +402,13 @@ fn resolve_floor_construction(model: &IfcModel) -> SurfaceConstruction {
         if slab.predefined_type == ".ROOF." {
             continue;
         }
-        if let Some(c) = resolve_construction_for_product(model, slab.id, "Slab") {
+        if let Some(c) = resolve_construction_for_product(model, slab.id, "Slab")
+            .filter(|c| !c.layers.is_empty())
+        {
             return c;
         }
     }
-    SurfaceConstruction::default()
+    placeholder_construction("Floor")
 }
 
 /// Resolve a single product's [`SurfaceConstruction`] by walking the
@@ -245,6 +441,9 @@ fn resolve_construction_for_product(
         name,
         layers,
         window: None,
+        // Issue #4879 — the layers come from the file, so this
+        // construction is not a substituted placeholder.
+        is_placeholder: false,
     })
 }
 
@@ -363,6 +562,10 @@ pub fn round_trip_via_ifc(schema: &SimulationSchemaV1) -> Result<SimulationSchem
 mod tests {
     use super::*;
     use crate::interop::ifc::parser::IfcParser;
+    use crate::interop::ifc::parser::{
+        IfcModel, IfcRoof, IfcSlab, IfcWall, LayerSet, LayerSetUsage, MaterialAssociation,
+        MaterialLayerSpec,
+    };
 
     const SAMPLE: &str = "\
 ISO-10303-21;
@@ -482,5 +685,232 @@ END-ISO-10303-21;
         let model = IfcParser::from_str(src).expect("parses");
         let err = IfcToSchema::new().convert(&model).expect_err("rejects");
         assert!(matches!(err, IfcError::Conversion(_)));
+    }
+
+    // -----------------------------------------------------------------
+    // Issue #4879 — placeholder provenance and interior walls.
+    // -----------------------------------------------------------------
+
+    /// One-space model with an associated envelope wall (`Wall-North`,
+    /// one concrete layer) and a second wall (`Wall-Partition`) that
+    /// carries **no** material association.
+    fn model_with_unassociated_wall() -> IfcModel {
+        let mut model = IfcModel::default();
+        model.spaces.push(IfcSpace {
+            id: 1,
+            global_id: "0Sp4cGu1D0000000000".to_string(),
+            name: "Zone1".to_string(),
+            long_name: None,
+            line: 1,
+        });
+        model.walls.push(IfcWall::new(
+            10,
+            "0W4llGu1D00000000000".to_string(),
+            "Wall-North".to_string(),
+            2,
+        ));
+        model.walls.push(IfcWall::new(
+            11,
+            "0W4llGu1D00000000001".to_string(),
+            "Wall-Partition".to_string(),
+            3,
+        ));
+        model.materials.insert(20, "Concrete".to_string());
+        model.material_layers.push(MaterialLayerSpec {
+            id: 30,
+            material_id: 20,
+            thickness: 0.200,
+            category: String::new(),
+            line: 4,
+        });
+        model.layer_sets.push(LayerSet {
+            id: 40,
+            layer_ids: vec![30],
+        });
+        model.layer_set_usages.push(LayerSetUsage {
+            id: 50,
+            layer_set_id: 40,
+        });
+        model.layer_set_usage_targets.insert(50, 40);
+        model.material_associations.push(MaterialAssociation {
+            id: 60,
+            related_object_ids: vec![10],
+            material_id: 50,
+            line: 5,
+        });
+        model
+    }
+
+    #[test]
+    fn wall_without_material_association_does_not_inherit_the_exterior_construction() {
+        let model = model_with_unassociated_wall();
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+
+        // The envelope keeps the file data of the associated wall.
+        assert!(
+            !schema.constructions.wall.is_placeholder,
+            "the envelope wall has file data and must not be flagged"
+        );
+        assert_eq!(schema.constructions.wall.layers.len(), 1);
+        assert_eq!(schema.constructions.wall.layers[0].name, "Concrete");
+
+        // The wall without a material association is represented by the
+        // interzone construction — never by the envelope construction.
+        let interzone = schema
+            .constructions
+            .interzone
+            .as_ref()
+            .expect("unassociated wall must be represented by the interzone construction");
+        assert!(
+            interzone.is_placeholder,
+            "no layer data in the file -> the interzone construction is a flagged placeholder"
+        );
+        assert_ne!(
+            interzone.layers, schema.constructions.wall.layers,
+            "the unassociated wall must not reuse the exterior construction"
+        );
+        assert!(
+            schema
+                .metadata
+                .description
+                .contains("no material association"),
+            "the import metadata must record the limitation: {}",
+            schema.metadata.description
+        );
+    }
+
+    #[test]
+    fn slab_and_roof_without_association_produce_marked_placeholders() {
+        let mut model = model_with_unassociated_wall();
+        model.slabs.push(IfcSlab {
+            id: 21,
+            global_id: "0Sl4bGu1D000000000000".to_string(),
+            name: "Slab".to_string(),
+            predefined_type: ".FLOOR.".to_string(),
+            line: 6,
+        });
+        model.roofs.push(IfcRoof {
+            id: 22,
+            global_id: "0R00fGu1D0000000000000".to_string(),
+            name: "Roof".to_string(),
+            predefined_type: ".NOTDEFINED.".to_string(),
+            line: 7,
+        });
+
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+
+        assert!(
+            schema.constructions.floor.is_placeholder,
+            "a slab with no material association must yield a flagged placeholder"
+        );
+        assert!(
+            schema.constructions.roof.is_placeholder,
+            "a roof with no material association must yield a flagged placeholder"
+        );
+        assert!(schema.constructions.floor.name.contains("placeholder"));
+        assert!(schema.constructions.roof.name.contains("placeholder"));
+        assert!(
+            !schema.constructions.wall.is_placeholder,
+            "the wall construction still comes from the file"
+        );
+        assert!(
+            schema.metadata.description.contains("placeholder"),
+            "the import metadata must record the substitution: {}",
+            schema.metadata.description
+        );
+    }
+
+    #[test]
+    fn interior_partition_with_own_material_becomes_the_interzone_construction() {
+        let mut model = model_with_unassociated_wall();
+        // Give the partition its own layer set and associate it.
+        model.materials.insert(21, "Gypsum".to_string());
+        model.material_layers.push(MaterialLayerSpec {
+            id: 31,
+            material_id: 21,
+            thickness: 0.012,
+            category: String::new(),
+            line: 8,
+        });
+        model.layer_sets.push(LayerSet {
+            id: 41,
+            layer_ids: vec![31],
+        });
+        model.layer_set_usages.push(LayerSetUsage {
+            id: 51,
+            layer_set_id: 41,
+        });
+        model.layer_set_usage_targets.insert(51, 41);
+        model.material_associations.push(MaterialAssociation {
+            id: 61,
+            related_object_ids: vec![11],
+            material_id: 51,
+            line: 9,
+        });
+
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+
+        let interzone = schema
+            .constructions
+            .interzone
+            .as_ref()
+            .expect("the partition must be represented by the interzone construction");
+        assert!(
+            !interzone.is_placeholder,
+            "the partition has file data and must not be flagged"
+        );
+        assert_eq!(interzone.layers.len(), 1);
+        assert_eq!(interzone.layers[0].name, "Gypsum");
+        // The envelope keeps the exterior wall's own data.
+        assert_eq!(schema.constructions.wall.layers[0].name, "Concrete");
+    }
+
+    #[test]
+    fn partition_only_model_leaves_the_envelope_as_a_marked_placeholder() {
+        let mut model = model_with_unassociated_wall();
+        // Drop the envelope wall and associate the partition instead.
+        model.walls.retain(|wall| wall.name == "Wall-Partition");
+        model.material_associations[0].related_object_ids = vec![11];
+
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+
+        assert!(
+            schema.constructions.wall.is_placeholder,
+            "no envelope wall data in the file -> flagged placeholder"
+        );
+        let interzone = schema
+            .constructions
+            .interzone
+            .as_ref()
+            .expect("the partition must be represented by the interzone construction");
+        assert!(!interzone.is_placeholder);
+        assert_eq!(interzone.layers[0].name, "Concrete");
+    }
+
+    #[test]
+    fn placeholder_flag_survives_a_serde_round_trip() {
+        let model = model_with_unassociated_wall();
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+
+        let json = serde_json::to_string(&schema).expect("serialises");
+        assert!(
+            json.contains("\"is_placeholder\":true"),
+            "the provenance flag must reach the wire format: {json}"
+        );
+        let back: SimulationSchemaV1 = serde_json::from_str(&json).expect("deserialises");
+        assert!(back.constructions.floor.is_placeholder);
+        assert!(back.constructions.roof.is_placeholder);
+    }
+
+    #[test]
+    fn file_constructions_keep_the_pre_4879_wire_shape() {
+        let model = IfcParser::from_str(SAMPLE).expect("parses");
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+
+        let json = serde_json::to_string(&schema).expect("serialises");
+        assert!(
+            !json.contains("is_placeholder"),
+            "constructions that come from the file must not change the wire shape: {json}"
+        );
     }
 }

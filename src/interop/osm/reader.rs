@@ -995,6 +995,9 @@ impl OsmReader {
             name: format!("{} Construction", surface_type),
             layers,
             window,
+            // Issue #4879 — the layers come from the OSM file, so this
+            // construction is file data and not a substituted placeholder.
+            is_placeholder: false,
         })
     }
 
