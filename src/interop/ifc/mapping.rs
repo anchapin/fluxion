@@ -149,7 +149,9 @@ pub fn import_ifc_with_limits(
 fn build_zone_geometry(space: &IfcSpace) -> ZoneGeometry {
     let _ = space; // Future: decode footprint polygon from `Representation`.
     ZoneGeometry {
-        name: space.name.clone(),
+        // Issue #4880 — prefer the human-readable `IfcSpace.LongName`;
+        // fall back to `IfcSpace.Name` (the room number) when absent.
+        name: space.display_name().to_string(),
         floor_area: DEFAULT_ZONE_FLOOR_AREA_M2,
         volume: DEFAULT_ZONE_FLOOR_AREA_M2 * DEFAULT_ZONE_HEIGHT_M,
         height: DEFAULT_ZONE_HEIGHT_M,
@@ -423,6 +425,47 @@ END-ISO-10303-21;
         // Roof construction has 1 layer (insulation, 0.1 m).
         assert_eq!(schema.constructions.roof.layers.len(), 1);
         assert!((schema.constructions.roof.layers[0].thickness - 0.100).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zone_display_name_prefers_space_long_name() {
+        // Issue #4880: the zone display name prefers `IfcSpace.LongName`
+        // ('Living') while `IfcSpace.Name` ('1') stays on the space.
+        let src = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSPACE('0Sp4cGu1D0000000000',#2,'1',$,$,$,$,'Living',.ELEMENT.,.INTERNAL.,$,$);
+ENDSEC;
+END-ISO-10303-21;
+";
+        let model = IfcParser::from_str(src).expect("parses");
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+        assert_eq!(schema.geometry.zones.len(), 1);
+        assert_eq!(schema.geometry.zones[0].name, "Living");
+        assert_eq!(model.spaces[0].name, "1");
+        assert_eq!(model.spaces[0].long_name.as_deref(), Some("Living"));
+    }
+
+    #[test]
+    fn zone_display_name_falls_back_to_space_name_without_long_name() {
+        let src = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSPACE('0Sp4cGu1D0000000000',#2,'1',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$,$);
+ENDSEC;
+END-ISO-10303-21;
+";
+        let model = IfcParser::from_str(src).expect("parses");
+        let schema = IfcToSchema::new().convert(&model).expect("converts");
+        assert_eq!(schema.geometry.zones.len(), 1);
+        assert_eq!(schema.geometry.zones[0].name, "1");
+        assert_eq!(model.spaces[0].long_name, None);
     }
 
     #[test]

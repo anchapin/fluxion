@@ -106,8 +106,29 @@ pub struct IfcRoof {
 pub struct IfcSpace {
     pub id: u64,
     pub global_id: String,
+    /// `IfcSpace.Name` — the short name (typically the room number,
+    /// e.g. `'1'`). Kept verbatim; never overwritten by [`Self::long_name`].
     pub name: String,
+    /// `IfcSpace.LongName` — the human-readable zone name (issue #4880).
+    ///
+    /// `None` when the file carries no long name (`$`) or an empty
+    /// string. The zone *display* name prefers this value and falls
+    /// back to [`Self::name`] — see [`Self::display_name`].
+    pub long_name: Option<String>,
     pub line: usize,
+}
+
+impl IfcSpace {
+    /// Display name for the zone (issue #4880).
+    ///
+    /// Prefers [`Self::long_name`] when it is present and non-empty,
+    /// otherwise falls back to [`Self::name`] (the room number).
+    pub fn display_name(&self) -> &str {
+        match self.long_name.as_deref() {
+            Some(long_name) if !long_name.trim().is_empty() => long_name,
+            _ => &self.name,
+        }
+    }
 }
 
 /// A typed `IFCWINDOW` entity (window opening in a wall).
@@ -397,6 +418,7 @@ impl IfcParser {
                     id: entity.id,
                     global_id,
                     name,
+                    long_name: extract_space_long_name(&entity.args),
                     line: entity.line,
                 });
                 model.entities.insert(
@@ -544,6 +566,45 @@ fn parse_root_like(entity: &RawEntity) -> Result<(String, String), IfcError> {
     })?;
     let name = extract_nth_quoted(&entity.args, 2).unwrap_or_default();
     Ok((global_id, name))
+}
+
+/// 0-based index of `IfcSpace.LongName` in the IFC4 attribute chain
+/// (issue #4880).
+///
+/// IFC4 `IfcSpace` inherits `LongName` from `IfcSpatialElement`, which
+/// sits directly after `IfcProduct`'s `Representation`:
+///
+/// ```text
+/// 0 GlobalId            4 ObjectType       8 CompositionType
+/// 1 OwnerHistory        5 ObjectPlacement  9 InteriorOrExteriorSpace
+/// 2 Name                6 Representation   10 PredefinedType
+/// 3 Description         7 LongName         11 ElevationWithFlooring
+/// ```
+const IFCSPACE_LONG_NAME_ARG_INDEX: usize = 7;
+
+/// 0-based index of `IfcSpace.LongName` in the IFC2X3-style attribute
+/// chain, where `InteriorOrExteriorSpace` occupies slot 7 and
+/// `LongName` follows in slot 8.
+///
+/// Only consulted when slot 7 does not carry a label, so IFC4 files
+/// (whose slot 8 is the `CompositionType` enum) are unaffected.
+const IFCSPACE_LONG_NAME_ARG_INDEX_LEGACY: usize = 8;
+
+/// Extract `IfcSpace.LongName` from a raw IFC4 argument list
+/// (issue #4880).
+///
+/// Returns `None` when the file carries no long name (`$`), when the
+/// slot holds a non-label value (an enum such as `.ELEMENT.`), or when
+/// the label is empty / whitespace-only.
+fn extract_space_long_name(args: &str) -> Option<String> {
+    let candidate = extract_nth_quoted(args, IFCSPACE_LONG_NAME_ARG_INDEX)
+        .or_else(|| extract_nth_quoted(args, IFCSPACE_LONG_NAME_ARG_INDEX_LEGACY))?;
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Resolve the file's declared length unit to a metres conversion
@@ -866,6 +927,73 @@ END-ISO-10303-21;
         assert_eq!(model.slabs.len(), 1);
         assert_eq!(model.slabs[0].name, "Slab");
         assert_eq!(model.slabs[0].predefined_type, ".FLOOR.");
+    }
+
+    #[test]
+    fn parses_space_long_name_and_keeps_room_number() {
+        // Issue #4880: IFC4 `IfcSpace` inherits `LongName` from
+        // `IfcSpatialElement`, which sits directly after
+        // `IfcProduct.Representation` (slot 7):
+        //   0=GlobalId, 1=OwnerHistory, 2=Name, 3=Description,
+        //   4=ObjectType, 5=ObjectPlacement, 6=Representation,
+        //   7=LongName, 8=CompositionType, 9=InteriorOrExteriorSpace,
+        //   10=PredefinedType, 11=ElevationWithFlooring.
+        let src = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSPACE('0Sp4cGu1D0000000000',#2,'1',$,$,$,$,'Living',.ELEMENT.,.INTERNAL.,$,$);
+ENDSEC;
+END-ISO-10303-21;
+";
+        let model = IfcParser::from_str(src).expect("parses");
+        assert_eq!(model.spaces.len(), 1);
+        let space = &model.spaces[0];
+        // The room number stays available on the parsed space ...
+        assert_eq!(space.name, "1");
+        // ... and the human-readable long name is captured separately.
+        assert_eq!(space.long_name.as_deref(), Some("Living"));
+        assert_eq!(space.display_name(), "Living");
+    }
+
+    #[test]
+    fn space_without_long_name_falls_back_to_name() {
+        let src = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSPACE('0Sp4cGu1D0000000000',#2,'1',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$,$);
+ENDSEC;
+END-ISO-10303-21;
+";
+        let model = IfcParser::from_str(src).expect("parses");
+        assert_eq!(model.spaces.len(), 1);
+        let space = &model.spaces[0];
+        assert_eq!(space.long_name, None);
+        assert_eq!(space.name, "1");
+        assert_eq!(space.display_name(), "1");
+    }
+
+    #[test]
+    fn space_with_empty_long_name_falls_back_to_name() {
+        let src = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSPACE('0Sp4cGu1D0000000000',#2,'1',$,$,$,$,'  ',.ELEMENT.,.INTERNAL.,$,$);
+ENDSEC;
+END-ISO-10303-21;
+";
+        let model = IfcParser::from_str(src).expect("parses");
+        let space = &model.spaces[0];
+        assert_eq!(space.long_name, None);
+        assert_eq!(space.display_name(), "1");
     }
 
     #[test]

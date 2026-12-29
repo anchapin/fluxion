@@ -564,3 +564,59 @@ END-ISO-10303-21;
     assert_eq!(model.windows[0].name, "Window-1");
     assert_eq!(model.doors[0].name, "Door-1");
 }
+
+// ---------------------------------------------------------------------------
+// Zone names — `IfcSpace.LongName` (issue #4880)
+// ---------------------------------------------------------------------------
+
+/// IFC4 `IfcSpace` attribute chain (0-indexed):
+/// 0=GlobalId, 1=OwnerHistory, 2=Name, 3=Description, 4=ObjectType,
+/// 5=ObjectPlacement, 6=Representation, 7=LongName, 8=CompositionType,
+/// 9=InteriorOrExteriorSpace, 10=PredefinedType, 11=ElevationWithFlooring.
+const SPACE_WITH_LONG_NAME: &str = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSPACE('0Sp4cGu1D0000000000',#2,'1',$,$,$,$,'Living',.ELEMENT.,.INTERNAL.,$,$);
+ENDSEC;
+END-ISO-10303-21;
+";
+
+const SPACE_WITHOUT_LONG_NAME: &str = "\
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSPACE('0Sp4cGu1D0000000000',#2,'1',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$,$);
+ENDSEC;
+END-ISO-10303-21;
+";
+
+#[test]
+fn zone_name_prefers_ifc_space_long_name() {
+    let model = IfcParser::from_str(SPACE_WITH_LONG_NAME).expect("parses");
+    assert_eq!(model.spaces.len(), 1);
+    // The room number survives on the parsed space ...
+    assert_eq!(model.spaces[0].name, "1");
+    // ... while the long name is captured separately.
+    assert_eq!(model.spaces[0].long_name.as_deref(), Some("Living"));
+
+    let schema = IfcToSchema::new().convert(&model).expect("converts");
+    assert_eq!(schema.geometry.zones.len(), 1);
+    assert_eq!(schema.geometry.zones[0].name, "Living");
+}
+
+#[test]
+fn zone_name_falls_back_to_ifc_space_name_without_long_name() {
+    let model = IfcParser::from_str(SPACE_WITHOUT_LONG_NAME).expect("parses");
+    assert_eq!(model.spaces.len(), 1);
+    assert_eq!(model.spaces[0].long_name, None);
+    assert_eq!(model.spaces[0].name, "1");
+
+    let schema = IfcToSchema::new().convert(&model).expect("converts");
+    assert_eq!(schema.geometry.zones.len(), 1);
+    assert_eq!(schema.geometry.zones[0].name, "1");
+}
