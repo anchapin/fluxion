@@ -466,6 +466,23 @@ pub struct SurfaceConstruction {
     pub name: String,
     pub layers: Vec<ConstructionLayer>,
     pub window: Option<WindowSpec>,
+    /// Issue #4879 — provenance flag: `true` when this construction is a
+    /// **placeholder** that an importer substituted because the source
+    /// file carried no material / layer data for it. `false` means the
+    /// layers come from the source file.
+    ///
+    /// Downstream consumers use the flag to tell a placeholder apart from
+    /// real file data (e.g. to refuse a default assembly as a measured
+    /// construction). The field is additive and `#[serde(default)]`, so
+    /// documents written before #4879 still load — as "not a placeholder"
+    /// — and documents that carry no placeholder keep their exact wire
+    /// shape (`skip_serializing_if`).
+    ///
+    /// The schema's own [`SurfaceConstruction::default`] assembly is *not*
+    /// flagged: importers that use it as a fallback set the flag
+    /// themselves.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_placeholder: bool,
 }
 
 impl Default for SurfaceConstruction {
@@ -478,8 +495,15 @@ impl Default for SurfaceConstruction {
                 ConstructionLayer::new("Wood siding", 0.14, 500.0, 1300.0, 0.009),
             ],
             window: Some(WindowSpec::default()),
+            is_placeholder: false,
         }
     }
+}
+
+/// `skip_serializing_if` helper — omit `false` booleans from the wire
+/// format so pre-existing documents keep their exact shape.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Set of construction assemblies for a building.
