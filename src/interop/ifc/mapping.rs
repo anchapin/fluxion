@@ -209,10 +209,7 @@ impl IfcToSchema {
         // and what happened to the per-zone storey assignment, so a
         // fallback area is never presented as a measurement and the
         // dropped assignment never disappears silently.
-        description.push_str(&format!(
-            " {}",
-            describe_area_sources(&area_sources)
-        ));
+        description.push_str(&format!(" {}", describe_area_sources(&area_sources)));
         description.push_str(&describe_storey_handling(model));
 
         let constructions = ConstructionSet {
