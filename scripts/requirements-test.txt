@@ -10,6 +10,12 @@
 # below are the ones this file's comments align with in
 # `requirements-dev.txt`; bump them deliberately after reviewing the
 # upstream release notes.
+#
+# Main-agent fix (2026-12-30): pyyaml, numpy and scikit-learn were bumped
+# to the nearest releases carrying CPython 3.12 wheels (6.0.2, 1.26.4,
+# 1.3.2). The versions first pinned here predate Python 3.12, so pip fell
+# back to source builds in CI and the PyYAML build fails against modern
+# Cython (`'build_ext' object has no attribute 'cython_sources'`).
 
 # Core test framework + plugins referenced by scripts/pytest.ini
 pytest==8.0.0
@@ -26,14 +32,14 @@ botocore==1.34.0
 # `import yaml`) and by `scripts/autonomous_parameter_sweep.py::load_brief_spec`
 # when a `--brief path/to/brief.yaml` is supplied (Issue #2951). Keep aligned
 # with the `pyyaml>=6.0` pin in `requirements-dev.txt`.
-pyyaml==6.0
+pyyaml==6.0.2
 
 # NumPy — required at pytest *collection* time by
 # `scripts/ci/test_generate_training_data.py` (top-level `import numpy`,
 # added by Issue #3454). Without it the Scripts Test Suite fails during
 # collection ("ModuleNotFoundError: No module named 'numpy'") before any
 # test runs. Keep aligned with the numpy pin in `requirements-dev.txt`.
-numpy==1.24.0
+numpy==1.26.4
 
 # tqdm — imported by `scripts/generate_training_data.py` (progress bars,
 # Issue #3454's companion module). Its absence surfaces as an ERROR at
@@ -50,4 +56,4 @@ tqdm==4.65.0
 # and `python-tests.yml` (both install exactly this file) while local dev venvs
 # (requirements-dev.txt) had it — the standing scripts-suite red family.
 # Keep aligned with the scikit-learn>=1.3.0 pin in `requirements-dev.txt`.
-scikit-learn==1.3.0
+scikit-learn==1.3.2
