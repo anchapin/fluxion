@@ -7,8 +7,10 @@ element 4196), which made the whole file invalid JSON.  Every strict parser
 Case-610 hourly series were unreadable.
 
 Nothing in this repository regenerates the files under
-``refdata/energyplus_reference/`` -- they are committed artifacts -- so this
-module is the guard that keeps them parseable:
+``refdata/energyplus_reference/`` from an EnergyPlus run -- they are
+committed artifacts, and ``scripts/regenerate_refdata_annual_kwh.py`` is the
+documented regeneration procedure for their ``annual`` block -- so this
+module is the guard that keeps them parseable and self-consistent:
 
 * ``test_committed_reference_json_files_parse`` parses **every** committed
   reference JSON file with the strict stdlib parser.  This is the regression
@@ -21,6 +23,13 @@ module is the guard that keeps them parseable:
 * ``test_stray_token_corruption_is_detected`` replays the exact pre-fix
   corruption on a scratch copy and asserts the guard reports it, so the guard
   cannot pass vacuously.
+* ``test_annual_kwh_matches_hourly_joule_series`` (Issue #4926) pins the
+  unit contract of the ``annual`` block: ``annual.heating_kwh`` and
+  ``annual.cooling_kwh`` must equal ``sum(hourly series) / 3.6e6`` -- the
+  hourly series are joules, so the annual figures must be kWh.  The shipped
+  files held kilojoules (``sum / 1000``) under a ``_kwh`` field name, which
+  overstated the EnergyPlus reference by 3.6x for every consumer that
+  trusted the name.
 
 The tests live under ``scripts/ci/`` because that is this repository's home
 for repository-data validation: the ``scripts-test-suite`` CI gate
@@ -49,6 +58,23 @@ EXPECTED_SERIES_LENGTH = 52_560
 
 #: The series every non-free-float case populates.
 CORE_SERIES = ("heating_energy", "cooling_energy", "hours")
+
+#: Joules per kilowatt-hour (Issue #4926).  The hourly series of these files
+#: are joules, so the annual kWh figures are ``sum(joules) / 3_600_000``.
+JOULES_PER_KWH = 3_600_000.0
+
+#: The ``annual`` fields and the hourly series each one is derived from.
+ANNUAL_FIELDS = (
+    ("heating_kwh", "heating_energy"),
+    ("cooling_kwh", "cooling_energy"),
+)
+
+#: Tolerance of the annual-vs-hourly comparison (Issue #4926).  The guard
+#: compares values that are written from the very same float sum, so the
+#: deviation is a rounding artefact only: 1e-9 relative (about 4e-6 kWh for
+#: a 4 000 kWh case) with a 1e-6 kWh absolute floor for the zero cases.
+ANNUAL_TOLERANCE_REL = 1e-9
+ANNUAL_TOLERANCE_ABS = 1e-6
 
 #: The reference files that must exist.  A missing file would make the parse
 #: guard pass vacuously, so the inventory is pinned explicitly.
@@ -186,6 +212,47 @@ def test_case_610_matches_aggregate_reference(repo_root: Path) -> None:
         aggregate = json.load(handle)
     assert aggregate["610"]["hourly"] == per_case["hourly"]
     assert aggregate["610"]["annual"] == per_case["annual"]
+
+
+def test_annual_kwh_matches_hourly_joule_series(repo_root: Path) -> None:
+    """Issue #4926: the ``annual`` block holds kWh, not kilojoules.
+
+    The hourly series of these files are joules, so the annual totals are
+    ``sum(hourly series) / 3.6e6`` kWh.  The shipped files carried
+    ``sum(hourly series) / 1000`` -- kilojoules -- under a ``_kwh`` field
+    name, overstating the EnergyPlus reference by 3.6x for every consumer
+    that trusts the name (Case 600 heating read 15 569 079 "kWh" instead of
+    4 324.744 kWh).
+
+    Every committed case file is checked, including the aggregate file
+    ``all_cases_reference.json``, which carries the same fields for all 14
+    cases.  ``scripts/regenerate_refdata_annual_kwh.py`` is the procedure
+    that produces the corrected values.
+    """
+    files = _reference_files(repo_root)
+    assert files, "no reference JSON files found under refdata/energyplus_reference/"
+
+    problems: list[str] = []
+    for path in files:
+        for case_id, payload in _case_payloads(path).items():
+            hourly = payload.get("hourly", {})
+            annual = payload.get("annual", {})
+            for field, series_name in ANNUAL_FIELDS:
+                expected = sum(hourly.get(series_name, [])) / JOULES_PER_KWH
+                actual = annual.get(field)
+                if actual is None:
+                    problems.append(f"{path.name}:{case_id}: missing 'annual.{field}'")
+                    continue
+                tolerance = max(
+                    ANNUAL_TOLERANCE_ABS, ANNUAL_TOLERANCE_REL * abs(expected)
+                )
+                if abs(float(actual) - expected) > tolerance:
+                    problems.append(
+                        f"{path.name}:{case_id}: 'annual.{field}' = {actual!r} "
+                        f"!= sum(hourly.{series_name}) / 3.6e6 = {expected!r} "
+                        f"(tolerance {tolerance:g} kWh)"
+                    )
+    assert not problems, "\n".join(problems)
 
 
 def test_stray_token_corruption_is_detected(repo_root: Path, tmp_path: Path) -> None:

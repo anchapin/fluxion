@@ -9,8 +9,8 @@
 // - hourly.heating_energy: cumulative energy in kJ (with resets on system OFF)
 // - hourly.cooling_energy: cumulative energy in kJ (with resets on system OFF)
 // - hourly.zone_air_temp: empty
-// - annual.heating_kwh: 5980173.77 kWh
-// - annual.cooling_kwh: 8993380.95 kWh
+// - annual.heating_kwh: 1661.16 kWh  (Issue #4926: = sum(hourly.heating_energy) / 3.6e6)
+// - annual.cooling_kwh: 2498.16 kWh  (Issue #4926: = sum(hourly.cooling_energy) / 3.6e6)
 //
 // Note: The 900_reference.json file does NOT contain solar_gain data,
 // so solar-specific tests are marked as #[ignore].
