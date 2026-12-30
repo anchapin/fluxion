@@ -558,6 +558,9 @@ fn build_constructions(idf: &IdfFile) -> Result<ConstructionSet, IdfError> {
                     name: name.clone(),
                     layers: layers.clone(),
                     window: Some(WindowSpec::default()),
+                    // Issue #4879 — the layers come from the IDF file, so
+                    // this construction is file data.
+                    is_placeholder: false,
                 },
             );
         }
@@ -592,6 +595,10 @@ fn default_surface() -> SurfaceConstruction {
             0.1,
         )],
         window: Some(WindowSpec::default()),
+        // Issue #4879 — this assembly is substituted because the IDF file
+        // carried no construction for the surface type, so it is flagged
+        // as a placeholder rather than file data.
+        is_placeholder: true,
     }
 }
 

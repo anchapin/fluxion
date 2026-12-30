@@ -40,10 +40,158 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::api::schema::ZoneGeometry;
-use crate::interop::ifc::parser::{IfcBuilding, IfcBuildingStorey, IfcModel, IfcSpace};
+use crate::interop::ifc::parser::{
+    IfcBuilding, IfcBuildingStorey, IfcModel, IfcSpace, QuantityArea,
+};
 
-const DEFAULT_ZONE_FLOOR_AREA_M2: f64 = 24.0;
+/// Fallback floor area (m²) used when a space declares neither a
+/// `Qto_SpaceBaseQuantities` area nor a decodable footprint polygon.
+///
+/// This is a **fallback, not a measurement**: it matches the 6 m × 4 m
+/// footprint of the shipped sample fixture (24 m²). Spaces that hit this
+/// path are counted and reported as fallbacks in the import metadata
+/// description (issue #4877) so they are never silently presented as
+/// measured areas.
+pub(crate) const FALLBACK_ZONE_FLOOR_AREA_M2: f64 = 24.0;
 const DEFAULT_ZONE_HEIGHT_M: f64 = 2.7;
+
+/// Where a zone's floor area came from (issue #4877).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum FloorAreaSource {
+    /// `Qto_SpaceBaseQuantities` → `IfcQuantityArea` named `GrossFloorArea`.
+    GrossFloorAreaQuantity,
+    /// `Qto_SpaceBaseQuantities` → `IfcQuantityArea` named `NetFloorArea`.
+    NetFloorAreaQuantity,
+    /// Footprint polygon decoded from `IfcSpace.Representation`.
+    Footprint,
+    /// Neither a declared quantity nor a decodable footprint — the
+    /// labelled 24 m² fallback.
+    Fallback,
+}
+
+/// Resolve the floor area of one space (issue #4877).
+///
+/// Resolution order:
+/// 1. the space's declared `Qto_SpaceBaseQuantities`
+///    (`GrossFloorArea` preferred over `NetFloorArea`),
+/// 2. the footprint polygon of `IfcSpace.Representation`,
+/// 3. the labelled 24 m² [`FALLBACK_ZONE_FLOOR_AREA_M2`] fallback.
+///
+/// The returned [`FloorAreaSource`] identifies which of the three was
+/// used, so callers can report fallbacks as fallbacks.
+pub(crate) fn resolve_space_floor_area(
+    model: &IfcModel,
+    space: &IfcSpace,
+) -> (f64, FloorAreaSource) {
+    if let Some((area, source)) = resolve_quantity_floor_area(model, space) {
+        return (area, source);
+    }
+    if let Some(area) = extract_space_floor_area(model, space).filter(|area| *area > 0.0) {
+        return (area, FloorAreaSource::Footprint);
+    }
+    (FALLBACK_ZONE_FLOOR_AREA_M2, FloorAreaSource::Fallback)
+}
+
+/// Resolve the floor area declared in the space's quantity set.
+///
+/// IFC4 carries the space base quantities in `Qto_SpaceBaseQuantities`,
+/// an `IfcElementQuantity` attached to the space through
+/// `IfcRelDefinesByProperties`:
+///
+/// ```text
+/// IfcSpace → IfcRelDefinesByProperties → IfcElementQuantity
+///          → [IfcQuantityArea]
+/// ```
+///
+/// Some exporters wrap the quantity set in an `IfcPropertySet`; that
+/// indirection is followed as well.
+///
+/// The quantity value is an `IfcAreaMeasure`: it carries its own area
+/// unit context and is therefore taken as declared — the file's *length*
+/// unit factor is deliberately **not** applied to it (that factor scales
+/// lengths, and the IFC4 default area unit is the square metre).
+fn resolve_quantity_floor_area(
+    model: &IfcModel,
+    space: &IfcSpace,
+) -> Option<(f64, FloorAreaSource)> {
+    let areas = quantity_areas_for_space(model, space);
+    // Gross before net: the gross area covers the whole zone footprint
+    // (including internal partitions and circulation), so it is the
+    // closer match for the area a thermal zone occupies; the net area
+    // excludes them and is only used when no gross area is declared.
+    if let Some(gross) = areas
+        .iter()
+        .find(|area| area.name.eq_ignore_ascii_case("GrossFloorArea"))
+    {
+        if gross.area_value > 0.0 {
+            return Some((gross.area_value, FloorAreaSource::GrossFloorAreaQuantity));
+        }
+    }
+    if let Some(net) = areas
+        .iter()
+        .find(|area| area.name.eq_ignore_ascii_case("NetFloorArea"))
+    {
+        if net.area_value > 0.0 {
+            return Some((net.area_value, FloorAreaSource::NetFloorAreaQuantity));
+        }
+    }
+    None
+}
+
+/// Collect every `IfcQuantityArea` attached to a space through its
+/// property / quantity sets.
+fn quantity_areas_for_space<'a>(model: &'a IfcModel, space: &IfcSpace) -> Vec<&'a QuantityArea> {
+    let mut quantity_set_ids: Vec<u64> = Vec::new();
+    for relation in &model.property_relations {
+        if !relation.related_object_ids.contains(&space.id) {
+            continue;
+        }
+        let definition_id = relation.relating_property_definition_id;
+        // Direct: the relationship points at the `IfcElementQuantity`.
+        if model
+            .element_quantities
+            .iter()
+            .any(|quantity_set| quantity_set.id == definition_id)
+        {
+            quantity_set_ids.push(definition_id);
+        }
+        // Indirect: the relationship points at an `IfcPropertySet` that
+        // carries the quantity set.
+        if let Some(property_set) = model
+            .property_sets
+            .iter()
+            .find(|set| set.id == definition_id)
+        {
+            for member_id in &property_set.has_property_ids {
+                if model
+                    .element_quantities
+                    .iter()
+                    .any(|quantity_set| quantity_set.id == *member_id)
+                {
+                    quantity_set_ids.push(*member_id);
+                }
+            }
+        }
+    }
+
+    let mut areas: Vec<&QuantityArea> = Vec::new();
+    for set_id in quantity_set_ids {
+        let Some(quantity_set) = model.element_quantities.iter().find(|set| set.id == set_id)
+        else {
+            continue;
+        };
+        for quantity_id in &quantity_set.quantity_ids {
+            if let Some(area) = model
+                .quantity_areas
+                .iter()
+                .find(|area| area.id == *quantity_id)
+            {
+                areas.push(area);
+            }
+        }
+    }
+    areas
+}
 
 /// Parses IFC4 STEP geometry entities and extracts zone geometry.
 ///
@@ -57,8 +205,10 @@ impl IfcGeometryParser {
     /// Parse an [`IfcModel`] and extract zone geometry.
     ///
     /// For each [`IfcSpace`] in the model, produces a [`ZoneGeometry`]
-    /// record. Floor area falls back to `DEFAULT_ZONE_FLOOR_AREA_M2`
-    /// (24 m²) when the footprint polygon cannot be decoded.
+    /// record. The floor area is resolved from the space's declared
+    /// `Qto_SpaceBaseQuantities` first, then from the footprint
+    /// polygon, and only then falls back to the labelled
+    /// [`FALLBACK_ZONE_FLOOR_AREA_M2`] (24 m²) default (issue #4877).
     ///
     /// Zone element assignment is derived from
     /// `IfcRelContainedInSpatialStructure` entities that reference the
@@ -102,8 +252,10 @@ fn build_zones(model: &IfcModel, _space_map: &HashMap<u64, &IfcSpace>) -> Vec<Zo
         .spaces
         .iter()
         .map(|space| {
-            let floor_area =
-                extract_space_floor_area(model, space).unwrap_or(DEFAULT_ZONE_FLOOR_AREA_M2);
+            // Declared `Qto_SpaceBaseQuantities` first, footprint
+            // geometry second, labelled 24 m² fallback last (issue
+            // #4877).
+            let (floor_area, _source) = resolve_space_floor_area(model, space);
             let height = extract_space_height(model, space).unwrap_or(DEFAULT_ZONE_HEIGHT_M);
             let volume = floor_area * height;
             ZoneGeometry {
@@ -124,7 +276,7 @@ fn build_zones(model: &IfcModel, _space_map: &HashMap<u64, &IfcSpace>) -> Vec<Zo
 /// → IfcExtrudedAreaSolid → IfcRectangleProfileDef
 ///
 /// Returns None if geometry cannot be decoded.
-fn extract_space_floor_area(model: &IfcModel, space: &IfcSpace) -> Option<f64> {
+pub(crate) fn extract_space_floor_area(model: &IfcModel, space: &IfcSpace) -> Option<f64> {
     let space_entity = model.entities.get(&space.id)?;
     let repr_ref = extract_nth_ref(&space_entity.args, 6)?;
 
