@@ -82,6 +82,11 @@ MANIFEST
 /.cache/
 /.pytest_cache/
 /.coverage
+# Coverage parallel-mode data files (subprocess coverage during the
+# scripts test suite writes .coverage.<host>.pid* files at the repo root
+# mid-run; the root-hygiene checker scans the live root, so these
+# transient artifacts must be ignored like /.coverage itself).
+/.coverage.*
 /htmlcov/
 /coverage/
 *.profraw
