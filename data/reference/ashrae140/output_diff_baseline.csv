@@ -1,29 +1,29 @@
-# repo_sha=a3201713a277eae26c38b9247678eca19be6044c
-# recorded_utc=2026-11-14T06:21:54Z
-# source=strict-gate log r143_strict.txt
+# repo_sha=55c05f29aee71562171906a0aa6a994b4c006a74
+# recorded_utc=2026-12-30T12:40:26Z
+# source=strict-gate log strict_gate_output.txt
 # Epsilon policy: 0.1% relative (issue #4281); intentional physics
 # changes re-record this file in the same PR via --update-baseline.
 case,metric,value,unit
-195,C,1.867000,MWh
-195,H,4.467000,MWh
-600,C,3.879000,MWh
-600,H,5.566000,MWh
+195,C,0.772000,MWh
+195,H,1.847000,MWh
+600,C,2.318000,MWh
+600,H,3.328000,MWh
 600FF,Tmax,49.420000,C
 600FF,Tmin,-12.350000,C
-610,C,2.071000,MWh
-610,H,6.365000,MWh
-620,C,3.614000,MWh
-620,H,7.281000,MWh
-630,C,2.394000,MWh
-630,H,8.313000,MWh
-640,C,3.879000,MWh
-640,H,3.443000,MWh
-650,C,2.654000,MWh
+610,C,1.236000,MWh
+610,H,3.806000,MWh
+620,C,2.160000,MWh
+620,H,4.355000,MWh
+630,C,1.431000,MWh
+630,H,4.972000,MWh
+640,C,2.318000,MWh
+640,H,2.093000,MWh
+650,C,1.584000,MWh
 650,H,0.000000,MWh
 650FF,Tmax,48.710000,C
 650FF,Tmin,-17.250000,C
-800,C,3.879000,MWh
-800,H,5.566000,MWh
+800,C,2.318000,MWh
+800,H,3.328000,MWh
 810,C,2.428000,MWh
 810,H,1.017000,MWh
 900,C,2.428000,MWh
