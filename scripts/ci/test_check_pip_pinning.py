@@ -309,3 +309,113 @@ def test_main_returns_one_when_dirty(checker, monkeypatch, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "FAIL" in out
     assert "pyyaml" in out
+
+
+# ---------------------------------------------------------------------------
+# Issue #4914: YAML comment text is prose, not a command.
+# ---------------------------------------------------------------------------
+
+
+def test_strip_yaml_comments_drops_full_line_comment(checker):
+    """A `#`-prefixed line is comment text and is removed whole."""
+    text = (
+        "      - run: |\n"
+        "          # A floating `pip install ruff` here would pick up a new minor.\n"
+        "          pip install 'ruff==0.14.5'\n"
+    )
+    stripped = checker._strip_yaml_comments(text)
+    assert "pip install ruff" not in stripped
+    assert "pip install 'ruff==0.14.5'" in stripped
+
+
+def test_strip_yaml_comments_drops_trailing_comment(checker):
+    """A trailing `# ...` note is removed; the command before it stays."""
+    stripped = checker._strip_yaml_comments("          pip install foo  # unpinned!\n")
+    assert stripped.strip() == "pip install foo"
+
+
+def test_strip_yaml_comments_keeps_hash_inside_quotes(checker):
+    """A `#` inside a quoted scalar is NOT a comment start."""
+    stripped = checker._strip_yaml_comments('          pip install "pkg#extra"\n')
+    assert '"pkg#extra"' in stripped
+
+
+def test_strip_yaml_comments_keeps_url_fragment(checker):
+    """A `#` that follows a non-space character (a URL fragment) is
+    not a comment start."""
+    stripped = checker._strip_yaml_comments(
+        "          curl https://example.com/#anchor\n"
+    )
+    assert "https://example.com/#anchor" in stripped
+
+
+def test_scan_workflow_comment_mentioning_install_not_flagged(
+    checker, tmp_path, monkeypatch
+):
+    """Regression (Issue #4914): a comment that merely MENTIONS an
+    unpinned `pip install` is prose and must NOT be reported — only the
+    real, pinned install next to it is scanned."""
+    wf = tmp_path / ".github" / "workflows" / "ci.yml"
+    wf.parent.mkdir(parents=True)
+    wf.write_text(
+        "name: t\n"
+        "jobs:\n"
+        "  cj:\n"
+        "    permissions:\n"
+        "      contents: write\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          # A floating `pip install ruff` here would silently pick\n"
+        "          # up a new minor release.\n"
+        "          pip install 'ruff==0.14.5'\n"
+    )
+    monkeypatch.setattr(checker, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(checker, "WORKFLOWS_DIR", wf.parent)
+    failures = checker.scan_workflow(wf)
+    assert failures == []
+
+
+def test_scan_workflow_real_unpinned_install_still_flagged(
+    checker, tmp_path, monkeypatch
+):
+    """The counterpart of the comment regression (Issue #4914): the very
+    same text, uncommented, IS an unpinned install and must still be
+    reported — the gate is not weakened by skipping comments."""
+    wf = tmp_path / ".github" / "workflows" / "ci.yml"
+    wf.parent.mkdir(parents=True)
+    wf.write_text(
+        "name: t\n"
+        "jobs:\n"
+        "  cj:\n"
+        "    permissions:\n"
+        "      contents: write\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          pip install ruff\n"
+    )
+    monkeypatch.setattr(checker, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(checker, "WORKFLOWS_DIR", wf.parent)
+    failures = checker.scan_workflow(wf)
+    assert any("cj" in line and "ruff" in line for line in failures)
+
+
+def test_scan_workflow_unpinned_install_with_trailing_comment_flagged(
+    checker, tmp_path, monkeypatch
+):
+    """A real unpinned install followed by a trailing comment is still
+    flagged — only the comment text is dropped, not the command."""
+    wf = tmp_path / ".github" / "workflows" / "ci.yml"
+    wf.parent.mkdir(parents=True)
+    wf.write_text(
+        "name: t\n"
+        "jobs:\n"
+        "  cj:\n"
+        "    permissions:\n"
+        "      contents: write\n"
+        "    steps:\n"
+        "      - run: pip install pyyaml  # not pinned\n"
+    )
+    monkeypatch.setattr(checker, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(checker, "WORKFLOWS_DIR", wf.parent)
+    failures = checker.scan_workflow(wf)
+    assert any("cj" in line and "pyyaml" in line for line in failures)

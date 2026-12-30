@@ -35,6 +35,13 @@ holds at the workflow level:
 Jobs without any of the above are out of scope — bare ``pip install``
 in a non-credential-bearing job is informational only (not a fail).
 
+Issue #4914: YAML comment text is prose, not a command. A ``#``-prefixed
+comment line (or a trailing ``# ...`` note) that merely *mentions* an
+unpinned ``pip install`` is ignored by the scanner, so the workflow's own
+prose is not reported as an unpinned install. A ``#`` inside a quoted
+scalar or a URL fragment is not a comment start and is left alone. The
+pin rule itself (``==`` / ``~=``, Issue #4203) is unchanged.
+
 Usage::
 
     python3 scripts/check_pip_pinning.py
@@ -215,6 +222,75 @@ def _classify_pip_install_args(args: str, workflow_path: Path) -> tuple[bool, st
     return False, f"unpinned: {' '.join(non_ok)}"
 
 
+# ---------------------------------------------------------------------------
+# YAML comment stripping
+# ---------------------------------------------------------------------------
+#
+# Workflow files carry prose that MENTIONS `pip install` without running
+# it: `#`-prefixed comment lines and trailing `# ...` notes. Issue
+# #4914: the scanner read that prose as commands and reported, e.g.,
+# "``ruff`` here would silently pick up new minor" as an unpinned
+# install -- a false positive on the Scripts Test Suite's own
+# workflow. Comment text must be ignored; the pin rule itself
+# (`==` / `~=`, Issue #4203) is unchanged.
+#
+# A `#` opens a comment only when it is preceded by whitespace (YAML
+# requires the separation) or when it starts the line's content, and
+# only when it is not inside a quoted scalar. So `#` inside a quoted
+# string (`pip install "pkg#extra"`) or a URL fragment
+# (`https://example.com/#anchor`) is left alone.
+
+
+def _strip_line_comment(line: str) -> str:
+    """Return `line` with any trailing YAML comment removed.
+
+    Quote state is tracked per line: an unterminated quote (an
+    apostrophe in prose, a shell string that spans lines) can only
+    affect its own line, never the rest of the file.
+    """
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote == "'":
+            # Inside a single-quoted scalar: only `''` escapes.
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            # Inside a double-quoted scalar: `\x` escapes.
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#":
+            prev = line[i - 1] if i > 0 else " "
+            if prev.isspace():
+                # Comment start -- drop the rest of the line.
+                return line[:i]
+            i += 1
+            continue
+        i += 1
+    return line
+
+
+def _strip_yaml_comments(text: str) -> str:
+    """Return `text` with YAML comment text removed, line by line."""
+    return "".join(_strip_line_comment(line) for line in text.splitlines(keepends=True))
+
+
 def _iter_jobs(workflow_text: str) -> list[tuple[str, str]]:
     """Yield (job_id, job_text) pairs from a workflow file body.
 
@@ -302,7 +378,13 @@ def scan_workflow(workflow_path: Path) -> list[str]:
     for job_id, job_text in _iter_jobs(text):
         if not _is_credential_bearing_job(job_text):
             continue
-        for match in _PIP_INSTALL_RE.finditer(job_text):
+        # Comment text is prose, not commands (Issue #4914): a comment
+        # that merely mentions an unpinned `pip install` must not be
+        # reported. The credential-bearing classification above still
+        # reads the raw job text, so stripping comments here cannot
+        # widen the gate's scope.
+        code_text = _strip_yaml_comments(job_text)
+        for match in _PIP_INSTALL_RE.finditer(code_text):
             args = match.group("args").strip()
             # Skip `pip install --help`, etc. — heuristic: require at
             # least one non-flag character beyond whitespace.
@@ -380,6 +462,10 @@ jobs:
       - run: pip install -r scripts/requirements-ci.txt
       - run: pip install boto3==1.35.36
       - run: pip install 'twine==5.1.1'
+      - run: |
+          # A floating `pip install ruff` here would silently pick up a
+          # new minor release -- prose, not a command (Issue #4914).
+          pip install 'ruff==0.14.5'
   safe-job:
     runs-on: ubuntu-latest
     steps:
@@ -447,6 +533,16 @@ def _selftest() -> int:
         return 1
     if any("requirements-ci.txt" in line for line in failures):
         print("FAIL: constraints file install falsely flagged", file=sys.stderr)
+        return 1
+    # Issue #4914: the comment above `pip install 'ruff==0.14.5'` mentions
+    # a floating `pip install ruff`; comment text is prose and must not
+    # be reported (the pinned install next to it must not be either).
+    if any("ruff" in line for line in failures):
+        print(
+            "FAIL: commented-out `pip install ruff` falsely flagged "
+            "(Issue #4914)",
+            file=sys.stderr,
+        )
         return 1
     # safe-job's `pip install pyyaml` should NOT appear in failures
     # because the job has no credentials.
