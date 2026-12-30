@@ -1,41 +1,45 @@
 """
-Tests for ``scripts/check_test_inventory_drift.py`` -- Issue #3442.
+Tests for ``scripts/check_test_inventory_drift.py``: Issues #3442, #4910.
 
 Regression guard for the test-inventory drift gate. Mirrors the
-``load_script`` + ``tmp_path`` mock-baseline pattern used by
-``test_check_orphan_modules.py`` and ``test_check_quarantine.py``:
-the script imports ``REPO_ROOT`` and path constants at module-load
-time, so each test that wants a synthetic baseline / inventory must
-redirect those constants before invoking ``main()``.
+``load_script`` + ``tmp_path`` mock pattern used by
+``test_check_orphan_modules.py``: the script imports ``REPO_ROOT``
+and path constants at module-load time, so each test redirects
+those constants (and the base-resolution / counting seams) before
+invoking ``main()``.
 
-Issue #3442 acceptance criteria are realised as six scenarios:
+Since Issue #4910 the gate is base-relative: it counts the live
+tree and the merge-base tree and fails only on an unapproved
+decrease of the lib or workspace test count. The scenarios:
 
-1. **Clean state** -- ``scripts/check_test_inventory_drift.py``
-   exits 0 against the real repo (committed inventory + committed
-   baseline match the live AST scan). A regression in the AST
-   parser, the ratchet constants, or the threshold logic would flip
-   this red.
-2. **Drift threshold fires** -- a synthetic inventory whose lib_tests
-   is 30 below baseline (and the BASELINE_* ratchet is bumped in
-   lock-step) trips the drift-threshold check, exit 1.
-3. **Ratchet catches growth** -- a synthetic inventory whose
-   lib_tests grows by 1 over the BASELINE_LIB_TESTS constant fires
-   the ratchet, exit 1, even when the per-PR baseline file is
-   left untouched.
-4. **Symmetric shrink is allowed** -- lowering lib_tests WITHOUT
-   raising the BASELINE_* constant is OK: the AST scan produces a
-   smaller live number, drift fails the threshold but the ratchet
-   does NOT block the cleanup PR.
-5. **--update-baseline rewrites the file** -- the gate's
-   ``--update-baseline`` path rewrites the frozen baseline to match
-   the live inventory, including a new ``captured_at`` timestamp.
-6. **--json output shape** -- the JSON mode emits the documented
-   schema with ``drift_violations`` / ``ratchet_failures`` keys.
+1. **Clean state** -- the gate exits 0 against the real repo when
+   compared against its own HEAD (base counts equal live counts).
+2. **Decrease fails** -- a synthetic live inventory below the base
+   inventory on lib_tests (or workspace_tests) exits 1.
+3. **Growth passes** -- a live inventory above the base exits 0
+   with no bookkeeping anywhere (the property #4910 exists for).
+4. **Overrides** -- a decrease passes with ``--allow-decrease``
+   or with a PR-body override; it still fails when the PR-body
+   lookup reports it could not check.
+5. **Unresolvable base is a hard error** -- exit 2, never a
+   silent fallback.
+6. **Baseline fallback** -- with no base indicated, the historical
+   baseline-JSON comparison still applies: the drift threshold
+   fires on a large delta, a within-tolerance delta passes, and
+   the mode-aware AST/verified selection (Issue #3711) holds.
+7. **--update-baseline rewrites the file** -- metrics and
+   metrics_ast are refreshed, and no pinned ``ratchet`` block is
+   written (the constants are gone).
+8. **--json output shape** -- both modes emit their documented
+   schema, including ``mode`` and ``would_fail``.
+9. **Real git plumbing** -- base resolution and worktree counting
+   run end to end against a synthetic two-commit repo.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -45,6 +49,14 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_NAME = "check_test_inventory_drift"
 SCRIPT = REPO_ROOT / "scripts" / f"{SCRIPT_NAME}.py"
+
+_GHA_ENV_VARS = (
+    "GITHUB_BASE_REF",
+    "GITHUB_EVENT_NAME",
+    "GITHUB_REF",
+    "GITHUB_REPOSITORY",
+    "GITHUB_TOKEN",
+)
 
 
 @pytest.fixture
@@ -58,38 +70,36 @@ def _write_json(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _write_agents_md(agents_md_path: Path, totals: dict) -> None:
-    """Write a synthetic AGENTS.md whose cited figures match ``totals``.
-
-    Stage 0 of the drift gate (Issue #4180) compares the AGENTS.md
-    citations against the live inventory. Synthetic test trees must keep
-    the two in sync, otherwise every test trips the citation check
-    before reaching the drift/ratchet logic it targets.
-    """
-    lib = totals["lib_tests_root"]
-    lib_ignored = totals["lib_ignored_root"]
-    workspace = totals["workspace_tests"]
-    workspace_ignored = totals["workspace_ignored"]
-    binaries = totals["test_binaries"]
-    sibling = workspace - lib
-    agents_md_path.write_text(
-        "# Synthetic AGENTS.md for drift-gate tests\n\n"
-        f"The bare `cargo test` therefore runs the root crate ONLY ({lib} lib tests + "
-        f"the root `[[test]]` entries) and silently SKIPS the remaining "
-        f"{sibling} sibling-crate tests.\n\n"
-        "| Source | Suite | Tests | Ignored | Notes |\n"
-        "|---|---|---|---|---|\n"
-        f"| `cargo test --lib` | root crate unit tests | {lib} | {lib_ignored} | synthetic |\n"
-        f"| `cargo test --workspace --exclude fluxion-tauri` | full workspace "
-        f"| {workspace} | {workspace_ignored} | synthetic |\n"
-        f"| Cargo test binaries | test binaries | {binaries} | n/a | synthetic |\n",
-        encoding="utf-8",
-    )
+def _inventory(lib: int, lib_ignored: int, workspace: int, workspace_ignored: int, binaries: int) -> dict:
+    return {
+        "schema_version": 1,
+        "totals": {
+            "lib_tests_root": lib,
+            "lib_ignored_root": lib_ignored,
+            "workspace_tests": workspace,
+            "workspace_ignored": workspace_ignored,
+            "test_binaries": binaries,
+        },
+        "by_crate": {},
+    }
 
 
-def _scrub_argv(monkeypatch: pytest.MonkeyPatch) -> None:
+def _baseline(lib: int, lib_ignored: int, workspace: int, workspace_ignored: int, binaries: int) -> dict:
+    return {
+        "schema_version": 1,
+        "metrics": {
+            "lib_tests": lib,
+            "lib_ignored": lib_ignored,
+            "workspace_tests": workspace,
+            "workspace_ignored": workspace_ignored,
+            "test_binaries": binaries,
+        },
+    }
+
+
+def _scrub_argv(monkeypatch: pytest.MonkeyPatch, *extra: str) -> None:
     """Reset ``sys.argv`` so the script's argparse doesn't see pytest's CLI."""
-    monkeypatch.setattr(sys, "argv", [SCRIPT_NAME])
+    monkeypatch.setattr(sys, "argv", [SCRIPT_NAME, *extra])
 
 
 def _redirect_paths(
@@ -100,14 +110,9 @@ def _redirect_paths(
     baseline: dict | None = None,
 ) -> tuple[Path, Path]:
     """Point the drift gate's path constants at a synthetic ``tmp_path``
-    mock layout and return ``(inventory_path, baseline_path)``.
-
-    The script computes ``DEFAULT_INVENTORY`` and ``DEFAULT_BASELINE``
-    at import time from ``Path(__file__).resolve().parent.parent``; the
-    ``_regenerate_inventory`` helper shells out to
-    ``GENERATOR_SCRIPT`` whose path is also module-level. All three
-    must be redirected so the synthetic trees don't collide with the
-    real repo's committed inventory.
+    layout, fake the live regeneration, scrub the GitHub Actions
+    environment, and default base resolution to "no base indicated"
+    (baseline fallback). Returns ``(inventory_path, baseline_path)``.
     """
     inventory_path = tmp_path / "tests" / "test_inventory.json"
     baseline_path = tmp_path / "tests" / "reference_data" / "test_inventory_baseline.json"
@@ -117,324 +122,301 @@ def _redirect_paths(
     baseline_path.parent.mkdir(parents=True, exist_ok=True)
     generator_script.parent.mkdir(parents=True, exist_ok=True)
 
-    if inventory is not None:
-        _write_json(inventory_path, inventory)
-    else:
-        # A minimum-valid inventory matching a no-op baseline.
-        _write_json(
-            inventory_path,
-            {
-                "schema_version": 1,
-                "totals": {
-                    "lib_tests_root": 100,
-                    "lib_ignored_root": 1,
-                    "workspace_tests": 250,
-                    "workspace_ignored": 5,
-                    "test_binaries": 10,
-                },
-                "by_crate": {},
-            },
-        )
-    if baseline is not None:
-        _write_json(baseline_path, baseline)
-    else:
-        _write_json(
-            baseline_path,
-            {
-                "schema_version": 1,
-                "metrics": {
-                    "lib_tests": 100,
-                    "lib_ignored": 1,
-                    "workspace_tests": 250,
-                    "workspace_ignored": 5,
-                    "test_binaries": 10,
-                },
-            },
-        )
+    if inventory is None:
+        inventory = _inventory(100, 1, 250, 5, 10)
+    if baseline is None:
+        baseline = _baseline(100, 1, 250, 5, 10)
+    _write_json(inventory_path, inventory)
+    _write_json(baseline_path, baseline)
 
     monkeypatch.setattr(drift_gate, "DEFAULT_INVENTORY", inventory_path)
     monkeypatch.setattr(drift_gate, "DEFAULT_BASELINE", baseline_path)
     monkeypatch.setattr(drift_gate, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(drift_gate, "GENERATOR_SCRIPT", generator_script)
 
-    # Keep the synthetic AGENTS.md citations in sync with the synthetic
-    # inventory (Issue #4180 Stage 0 compares the two). Read back what was
-    # actually written so custom inventories stay consistent.
-    written_totals = json.loads(inventory_path.read_text(encoding="utf-8"))["totals"]
-    _write_agents_md(tmp_path / "AGENTS.md", written_totals)
+    for var in _GHA_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
 
-    def _fake_regenerate(cargo_target_dir, verify):  # noqa: ARG001
+    def _fake_regenerate(cargo_target_dir, verify, root=None):
         return json.loads(inventory_path.read_text(encoding="utf-8"))
 
     monkeypatch.setattr(drift_gate, "_regenerate_inventory", _fake_regenerate)
+    monkeypatch.setattr(
+        drift_gate, "_resolve_base_sha", lambda explicit_ref: (None, None)
+    )
     return inventory_path, baseline_path
 
 
+def _use_base(drift_gate, monkeypatch: pytest.MonkeyPatch, base_inventory: dict) -> None:
+    """Make base resolution succeed and base counting return ``base_inventory``."""
+    monkeypatch.setattr(
+        drift_gate, "_resolve_base_sha", lambda explicit_ref: ("a" * 40, None)
+    )
+    monkeypatch.setattr(
+        drift_gate,
+        "_count_base_tree",
+        lambda base_sha, cargo_target_dir: base_inventory,
+    )
+
+
 # ---------------------------------------------------------------------------
-# Test 1: Clean state against the real repo
+# Test 1: Clean state against the real repo (base-relative vs own HEAD)
 # ---------------------------------------------------------------------------
 
 
 def test_script_exits_zero_on_clean_repo():
-    """The drift gate exits 0 against the real repo when the live
-    inventory and the committed baseline are in sync (the seeded
-    baseline matches the AST scan).
-
-    Pin against drift: a regression in the generator AST scan, the
-    ratchet constants, or the threshold logic that flips the live
-    repo to "drift" mode would fail this test.
+    """The drift gate exits 0 against the real repo when the base is
+    the repo's own HEAD: base counts equal live counts by
+    construction, so any regression in base resolution, worktree
+    counting, or the comparison flips this red.
     """
     result = subprocess.run(
-        ["python3", str(SCRIPT), "--no-verify"],
+        ["python3", str(SCRIPT), "--no-verify", "--base-ref", "HEAD"],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
-        timeout=120,
+        check=False,
+        timeout=300,
     )
     assert result.returncode == 0, (
-        f"expected exit 0 (no drift), got rc={result.returncode}\n"
+        f"expected exit 0 (no decrease vs own HEAD), got rc={result.returncode}\n"
         f"stdout:\n{result.stdout}\n"
         f"stderr:\n{result.stderr}"
     )
-    assert "Test-inventory drift gate" in result.stdout
-    assert "No drift-threshold violations" in result.stdout
-    assert "No ratchet violations" in result.stdout
+    assert "mode: base-relative" in result.stdout
+    assert "No test-count decreases" in result.stdout
 
 
 # ---------------------------------------------------------------------------
-# Test 2: Drift threshold fires
+# Test 2: Base-relative decrease fails
 # ---------------------------------------------------------------------------
 
 
-def test_drift_threshold_fires_on_large_delta(
+def test_base_relative_lib_decrease_fails(drift_gate, tmp_path, monkeypatch, capsys):
+    """A live lib_tests below the base count exits 1: this is the
+    silent-shrink failure mode the gate exists to catch."""
+    _redirect_paths(
+        drift_gate,
+        tmp_path,
+        monkeypatch,
+        inventory=_inventory(70, 1, 250, 5, 10),
+    )
+    _use_base(drift_gate, monkeypatch, _inventory(100, 1, 250, 5, 10))
+    _scrub_argv(monkeypatch, "--no-verify")
+
+    rc = drift_gate.main()
+    out = capsys.readouterr().out
+
+    assert rc == 1, f"expected FAIL (lib decrease), got rc={rc}\noutput:\n{out}"
+    assert "lib_tests" in out
+    assert "Test-count decreases without an override" in out
+
+
+def test_base_relative_workspace_decrease_fails(
     drift_gate, tmp_path, monkeypatch, capsys
 ):
-    """An inventory whose lib_tests is far enough below the baseline
-    (and the BASELINE_* ratchet is bumped in lock-step) trips the
-    drift-threshold check -> exit 1.
+    """A workspace_tests decrease fails even when lib_tests is flat."""
+    _redirect_paths(
+        drift_gate,
+        tmp_path,
+        monkeypatch,
+        inventory=_inventory(100, 1, 240, 5, 10),
+    )
+    _use_base(drift_gate, monkeypatch, _inventory(100, 1, 250, 5, 10))
+    _scrub_argv(monkeypatch, "--no-verify")
 
-    With OR-semantics, the gate fails if EITHER the absolute change
-    is > ``DIFF_TOLERANCE_ABS`` OR the relative change is >
-    ``DIFF_TOLERANCE_PCT``. A 30-test shrink on a 100-test baseline
-    satisfies both branches, so the gate fires loudly.
-    """
-    baseline = {
-        "schema_version": 1,
-        "metrics": {
-            "lib_tests": 100,
-            "lib_ignored": 1,
-            "workspace_tests": 250,
-            "workspace_ignored": 5,
-            "test_binaries": 10,
-        },
-    }
-    # ``verify`` mode requires running cargo, which our mock-side does
-    # NOT support; the reroute via ``_redirect_paths`` wires a fake
-    # regenerator that returns the inventory straight from disk.
-    inventory = {
-        "schema_version": 1,
-        "totals": {
-            "lib_tests_root": 100 - 30,  # 30 below baseline (>5% and >25 abs)
-            "lib_ignored_root": 1,
-            "workspace_tests": 250,
-            "workspace_ignored": 5,
-            "test_binaries": 10,
-        },
-        "by_crate": {},
-    }
-    _redirect_paths(drift_gate, tmp_path, monkeypatch, inventory=inventory, baseline=baseline)
-    # Lower the ratchet so the BASELINE_LIB_TESTS check doesn't fire
-    # first; the goal here is to verify the DRIFT threshold (per-pr
-    # baseline file) is what trips, separate from the ratchet.
-    monkeypatch.setattr(drift_gate, "BASELINE_LIB_TESTS", 100 - 30)
-    _scrub_argv(monkeypatch)
+    rc = drift_gate.main()
+    out = capsys.readouterr().out
+
+    assert rc == 1, f"expected FAIL (workspace decrease), got rc={rc}\noutput:\n{out}"
+    assert "workspace_tests" in out
+
+
+# ---------------------------------------------------------------------------
+# Test 3: Growth passes with no bookkeeping
+# ---------------------------------------------------------------------------
+
+
+def test_base_relative_growth_passes(drift_gate, tmp_path, monkeypatch, capsys):
+    """Growth above the base exits 0. Under the pre-#4910 ratchet
+    this needed a baseline bump in the same PR; the base-relative
+    gate must not ask for one."""
+    _redirect_paths(
+        drift_gate,
+        tmp_path,
+        monkeypatch,
+        inventory=_inventory(130, 2, 320, 6, 11),
+    )
+    _use_base(drift_gate, monkeypatch, _inventory(100, 1, 250, 5, 10))
+    _scrub_argv(monkeypatch, "--no-verify")
+
+    rc = drift_gate.main()
+    out = capsys.readouterr().out
+
+    assert rc == 0, f"expected PASS (growth), got rc={rc}\noutput:\n{out}"
+    assert "No test-count decreases" in out
+
+
+# ---------------------------------------------------------------------------
+# Test 4: Overrides
+# ---------------------------------------------------------------------------
+
+
+def test_decrease_allowed_with_flag_override(drift_gate, tmp_path, monkeypatch, capsys):
+    """``--allow-decrease "<reason>"`` lets a decrease through and
+    the reason is printed for the record."""
+    _redirect_paths(
+        drift_gate,
+        tmp_path,
+        monkeypatch,
+        inventory=_inventory(70, 1, 250, 5, 10),
+    )
+    _use_base(drift_gate, monkeypatch, _inventory(100, 1, 250, 5, 10))
+    _scrub_argv(
+        monkeypatch, "--no-verify", "--allow-decrease", "removed the obsolete suite"
+    )
+
+    rc = drift_gate.main()
+    out = capsys.readouterr().out
+
+    assert rc == 0, f"expected PASS (flag override), got rc={rc}\noutput:\n{out}"
+    assert "accepted under override" in out
+    assert "removed the obsolete suite" in out
+
+
+def test_decrease_allowed_with_pr_body_override(
+    drift_gate, tmp_path, monkeypatch, capsys
+):
+    """In GitHub Actions, a PR-body override found by
+    ``_github_pr_override`` lets a decrease through."""
+    _redirect_paths(
+        drift_gate,
+        tmp_path,
+        monkeypatch,
+        inventory=_inventory(70, 1, 250, 5, 10),
+    )
+    _use_base(drift_gate, monkeypatch, _inventory(100, 1, 250, 5, 10))
+    monkeypatch.setenv("GITHUB_REF", "refs/pull/42/merge")
+    monkeypatch.setattr(
+        drift_gate, "_github_pr_override", lambda: ("cleanup approved", None)
+    )
+    _scrub_argv(monkeypatch, "--no-verify")
+
+    rc = drift_gate.main()
+    out = capsys.readouterr().out
+
+    assert rc == 0, f"expected PASS (PR-body override), got rc={rc}\noutput:\n{out}"
+    assert "cleanup approved" in out
+
+
+def test_decrease_fails_when_pr_override_unchecked(
+    drift_gate, tmp_path, monkeypatch, capsys
+):
+    """When the PR-body lookup reports it could not check (API
+    unreachable), the gate treats the PR as having no override:
+    the decrease still fails and the note is printed."""
+    _redirect_paths(
+        drift_gate,
+        tmp_path,
+        monkeypatch,
+        inventory=_inventory(70, 1, 250, 5, 10),
+    )
+    _use_base(drift_gate, monkeypatch, _inventory(100, 1, 250, 5, 10))
+    monkeypatch.setenv("GITHUB_REF", "refs/pull/42/merge")
+    monkeypatch.setattr(
+        drift_gate,
+        "_github_pr_override",
+        lambda: (
+            None,
+            "PR-body override check failed (boom); treating the PR as having no override.",
+        ),
+    )
+    _scrub_argv(monkeypatch, "--no-verify")
+
+    rc = drift_gate.main()
+    out = capsys.readouterr().out
+
+    assert rc == 1, f"expected FAIL (override unchecked), got rc={rc}\noutput:\n{out}"
+    assert "PR-body override check failed" in out
+
+
+# ---------------------------------------------------------------------------
+# Test 5: Unresolvable base is a hard error
+# ---------------------------------------------------------------------------
+
+
+def test_unresolvable_base_is_hard_error(drift_gate, tmp_path, monkeypatch, capsys):
+    """A base that was indicated but cannot be resolved exits 2
+    instead of silently falling back to the baseline comparison."""
+    _redirect_paths(drift_gate, tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        drift_gate,
+        "_resolve_base_sha",
+        lambda explicit_ref: (None, "could not resolve a base commit"),
+    )
+    _scrub_argv(monkeypatch, "--no-verify", "--base-ref", "origin/develop")
+
+    rc = drift_gate.main()
+    err = capsys.readouterr().err
+
+    assert rc == 2, f"expected exit 2 (unresolvable base), got rc={rc}"
+    assert "could not resolve a base commit" in err
+
+
+# ---------------------------------------------------------------------------
+# Test 6: Baseline fallback (no base indicated)
+# ---------------------------------------------------------------------------
+
+
+def test_fallback_drift_threshold_fires(drift_gate, tmp_path, monkeypatch, capsys):
+    """Fallback mode: a live lib_tests 30 below the baseline (beyond
+    both the 5% and the 25-test tolerances) trips the drift
+    threshold, exit 1."""
+    _redirect_paths(
+        drift_gate,
+        tmp_path,
+        monkeypatch,
+        inventory=_inventory(70, 1, 250, 5, 10),
+        baseline=_baseline(100, 1, 250, 5, 10),
+    )
+    _scrub_argv(monkeypatch, "--no-verify")
 
     rc = drift_gate.main()
     out = capsys.readouterr().out
 
     assert rc == 1, f"expected FAIL (drift threshold), got rc={rc}\noutput:\n{out}"
-    assert "lib_tests" in out
+    assert "baseline fallback" in out
     assert "Drift-threshold violations" in out
+    assert "lib_tests" in out
 
 
-# ---------------------------------------------------------------------------
-# Test 3: Ratchet catches growth above BASELINE_*
-# ---------------------------------------------------------------------------
-
-
-def test_ratchet_catches_growth_above_baseline_constant(
-    drift_gate, tmp_path, monkeypatch, capsys
-):
-    """An inventory whose lib_tests exceeds the BASELINE_LIB_TESTS
-    constant trips the ratchet, exit 1, even when the per-PR baseline
-    file is left untouched.
-
-    Simulates a PR that adds tests without bumping the ratchet
-    constant -- exactly the failure mode Issue #3442 was set up to
-    catch.
-    """
-    # Per-PR baseline file says lib_tests is 99 (allowed).
-    baseline = {
-        "schema_version": 1,
-        "metrics": {
-            "lib_tests": 99,
-            "lib_ignored": 1,
-            "workspace_tests": 250,
-            "workspace_ignored": 5,
-            "test_binaries": 10,
-        },
-    }
-    # Live AST scan reports lib_tests is 100 -- exceeds the ratchet
-    # constant (which is still 99 from the previous accepted HEAD).
-    inventory = {
-        "schema_version": 1,
-        "totals": {
-            "lib_tests_root": 100,
-            "lib_ignored_root": 1,
-            "workspace_tests": 250,
-            "workspace_ignored": 5,
-            "test_binaries": 10,
-        },
-        "by_crate": {},
-    }
-    _redirect_paths(drift_gate, tmp_path, monkeypatch, inventory=inventory, baseline=baseline)
-    monkeypatch.setattr(drift_gate, "BASELINE_LIB_TESTS", 99)
-    _scrub_argv(monkeypatch)
+def test_fallback_within_tolerance_passes(drift_gate, tmp_path, monkeypatch, capsys):
+    """Fallback mode: a small shrink inside both tolerances passes.
+    (The fallback is the local-only path; the binding no-decrease
+    rule lives in the base-relative mode.)"""
+    _redirect_paths(
+        drift_gate,
+        tmp_path,
+        monkeypatch,
+        inventory=_inventory(96, 1, 250, 5, 10),
+        baseline=_baseline(100, 1, 250, 5, 10),
+    )
+    _scrub_argv(monkeypatch, "--no-verify")
 
     rc = drift_gate.main()
     out = capsys.readouterr().out
 
-    assert rc == 1, f"expected FAIL (ratchet violation), got rc={rc}\noutput:\n{out}"
-    assert "Ratchet violations" in out
-    assert "BASELINE_LIB_TESTS" in out
+    assert rc == 0, f"expected PASS (within tolerance), got rc={rc}\noutput:\n{out}"
+    assert "No drift-threshold violations" in out
 
 
-# ---------------------------------------------------------------------------
-# Test 4: Symmetric shrink is allowed (cleaner approach)
-# ---------------------------------------------------------------------------
-
-
-def test_symmetric_shrink_is_permitted(
+def test_fallback_mode_aware_baseline_selection(
     drift_gate, tmp_path, monkeypatch, capsys
 ):
-    """Lowering lib_tests WITHOUT raising the BASELINE_* constant is
-    OK in principle: the AST scan produces a smaller live number, no
-    ratchet violation fires. (The drift-threshold check IS allowed to
-    fire — that's the "make it visible" layer — but the ratchet is the
-    binding constraint and it does not block shrinks.)
-
-    This is the "cleanup PR" path -- deleting a redundant coverage
-    binary should not be blocked by the ratchet, even though the
-    drift-threshold check surfaces the change so reviewers notice it.
-    The test simulates the case where the shrink is within tolerance
-    (so drift-threshold also passes) to confirm the ratchet does not
-    trip on a clean cleanup.
-    """
-    # Per-PR baseline file: lib_tests = 100
-    baseline = {
-        "schema_version": 1,
-        "metrics": {
-            "lib_tests": 100,
-            "lib_ignored": 1,
-            "workspace_tests": 250,
-            "workspace_ignored": 5,
-            "test_binaries": 10,
-        },
-    }
-    # Live: lib_tests = 91 (down 9; within ±5%/±9 (5% of 100 = 5;
-    # abs 9 > absolute-tolerance floor of 5 -> the relative branch
-    # trips). Use a 4-step shrink to stay strictly inside both bounds.)
-    inventory = {
-        "schema_version": 1,
-        "totals": {
-            "lib_tests_root": 96,
-            "lib_ignored_root": 1,
-            "workspace_tests": 250,
-            "workspace_ignored": 5,
-            "test_binaries": 10,
-        },
-        "by_crate": {},
-    }
-    _redirect_paths(drift_gate, tmp_path, monkeypatch, inventory=inventory, baseline=baseline)
-    monkeypatch.setattr(drift_gate, "BASELINE_LIB_TESTS", 100)  # unchanged
-    _scrub_argv(monkeypatch)
-
-    rc = drift_gate.main()
-    out = capsys.readouterr().out
-
-    assert rc == 0, (
-        f"expected PASS (clean shrink within tolerance), got rc={rc}\noutput:\n{out}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Test 5: --update-baseline rewrites the file
-# ---------------------------------------------------------------------------
-
-
-def test_update_baseline_rewrites_file(
-    drift_gate, tmp_path, monkeypatch
-):
-    """The ``--update-baseline`` path rewrites the frozen baseline to
-    match the live inventory, including a new ``captured_at`` timestamp
-    and the ratchet constants block.
-    """
-    inventory = {
-        "schema_version": 1,
-        "totals": {
-            "lib_tests_root": 99,
-            "lib_ignored_root": 2,
-            "workspace_tests": 198,
-            "workspace_ignored": 3,
-            "test_binaries": 7,
-        },
-        "by_crate": {},
-    }
-    initial_baseline = {
-        "schema_version": 1,
-        "metrics": {
-            "lib_tests": 100,
-            "lib_ignored": 1,
-            "workspace_tests": 200,
-            "workspace_ignored": 5,
-            "test_binaries": 10,
-        },
-    }
-    inventory_path, baseline_path = _redirect_paths(
-        drift_gate, tmp_path, monkeypatch, inventory=inventory, baseline=initial_baseline
-    )
-    monkeypatch.setattr(sys, "argv", [SCRIPT_NAME, "--update-baseline", "--no-verify"])
-
-    rc = drift_gate.main()
-    assert rc == 0, "expected --update-baseline to exit 0"
-
-    # The baseline file MUST have been rewritten.
-    assert baseline_path.exists(), "expected baseline file to be written"
-    updated = json.loads(baseline_path.read_text(encoding="utf-8"))
-    assert updated["metrics"]["lib_tests"] == 99
-    assert updated["metrics"]["lib_ignored"] == 2
-    assert updated["metrics"]["workspace_tests"] == 198
-    assert updated["metrics"]["workspace_ignored"] == 3
-    assert updated["metrics"]["test_binaries"] == 7
-    assert "captured_at" in updated
-    assert "ratchet" in updated
-    assert updated["ratchet"]["BASELINE_LIB_TESTS"] == drift_gate.BASELINE_LIB_TESTS
-
-
-# ---------------------------------------------------------------------------
-# Test 5b: Mode-aware baseline selection (Issue #3711)
-# ---------------------------------------------------------------------------
-
-
-def test_mode_aware_baseline_selection(drift_gate, tmp_path, monkeypatch, capsys):
-    """AST live counts compare against ``metrics_ast``; verified live
-    counts compare against ``metrics`` (Issue #3711).
-
-    The two gate modes count differently by construction (~9% apart on
-    headline metrics), so a single baseline dict cannot serve both. The
-    baseline carries both snapshots; this pins the like-for-like
-    selection in each mode.
-    """
+    """Fallback mode keeps the Issue #3711 like-for-like selection:
+    AST live counts compare against ``metrics_ast``; verified live
+    counts compare against ``metrics``; a mismatched pairing against
+    a legacy single-dict baseline still fails."""
     baseline = {
         "schema_version": 1,
         "metrics": {
@@ -452,79 +434,81 @@ def test_mode_aware_baseline_selection(drift_gate, tmp_path, monkeypatch, capsys
             "test_binaries": 10,
         },
     }
-    ast_inventory = {
-        "schema_version": 1,
-        "totals": {
-            "lib_tests_root": 4107,
-            "lib_ignored_root": 9,
-            "workspace_tests": 8534,
-            "workspace_ignored": 119,
-            "test_binaries": 10,
-        },
-        "by_crate": {},
-    }
-    verified_inventory = {
-        "schema_version": 1,
-        "totals": {
-            "lib_tests_root": 3774,
-            "lib_ignored_root": 6,
-            "workspace_tests": 7859,
-            "workspace_ignored": 133,
-            "test_binaries": 10,
-        },
-        "by_crate": {},
-        "verify": {
-            "matched": True,
-            "lib_tests": 3774,
-            "lib_ignored": 6,
-            "workspace_tests": 7859,
-            "workspace_ignored": 133,
-        },
+    ast_inventory = _inventory(4107, 9, 8534, 119, 10)
+    verified_inventory = _inventory(3774, 6, 7859, 133, 10)
+    verified_inventory["verify"] = {
+        "matched": True,
+        "lib_tests": 3774,
+        "lib_ignored": 6,
+        "workspace_tests": 7859,
+        "workspace_ignored": 133,
     }
     inventory_path, baseline_path = _redirect_paths(
         drift_gate, tmp_path, monkeypatch, inventory=ast_inventory, baseline=baseline
     )
 
-    # 1) AST-mode live counts (no verify block) must compare against
-    #    ``metrics_ast``: under the pre-#3711 single-dict behavior the
-    #    119 vs 133 gap (11.8% > 5% tolerance) would fail.
-    _scrub_argv(monkeypatch)
+    # 1) AST live counts must compare against ``metrics_ast``.
+    _scrub_argv(monkeypatch, "--no-verify")
     rc = drift_gate.main()
     assert rc == 0, "AST live counts must compare against metrics_ast"
 
-    # 2) Verified live counts (verify.matched=True) must compare
-    #    against ``metrics``: the same live counts against metrics_ast
-    #    would trip the drift threshold in the other direction.
+    # 2) Verified live counts must compare against ``metrics``.
     inventory_path.write_text(json.dumps(verified_inventory), encoding="utf-8")
-    _write_agents_md(tmp_path / "AGENTS.md", verified_inventory["totals"])
     _scrub_argv(monkeypatch)
     rc = drift_gate.main()
     assert rc == 0, "verified live counts must compare against metrics"
 
-    # 3) Cross-mode comparison still fails (the property that made the
-    #    gate red on develop pre-#3711): verified live counts must NOT
-    #    silently compare against metrics_ast when the baseline lacks
-    #    it — here we only pin that a genuinely mismatched pairing is
-    #    reported, via the AST inventory against the verified metrics
-    #    when metrics_ast is absent.
+    # 3) Cross-mode comparison still fails: AST live counts against
+    #    a metrics-only baseline trip the drift threshold.
     stripped_baseline = {k: v for k, v in baseline.items() if k != "metrics_ast"}
     baseline_path.write_text(json.dumps(stripped_baseline), encoding="utf-8")
     inventory_path.write_text(json.dumps(ast_inventory), encoding="utf-8")
-    _write_agents_md(tmp_path / "AGENTS.md", ast_inventory["totals"])
-    _scrub_argv(monkeypatch)
+    _scrub_argv(monkeypatch, "--no-verify")
     rc = drift_gate.main()
     assert rc == 1, "legacy single-dict baselines must keep prior behavior"
     assert "Drift-threshold violations" in capsys.readouterr().out
 
 
+# ---------------------------------------------------------------------------
+# Test 7: --update-baseline rewrites the file (new shape, no ratchet)
+# ---------------------------------------------------------------------------
+
+
+def test_update_baseline_rewrites_file(drift_gate, tmp_path, monkeypatch):
+    """The ``--update-baseline`` path rewrites the local fallback
+    baseline to match the live inventory, with a new ``captured_at``
+    timestamp and NO ``ratchet`` block: the pinned constants the
+    block used to mirror no longer exist (Issue #4910)."""
+    _inventory_path, baseline_path = _redirect_paths(
+        drift_gate,
+        tmp_path,
+        monkeypatch,
+        inventory=_inventory(99, 2, 198, 3, 7),
+        baseline=_baseline(100, 1, 200, 5, 10),
+    )
+    monkeypatch.setattr(sys, "argv", [SCRIPT_NAME, "--update-baseline", "--no-verify"])
+
+    rc = drift_gate.main()
+    assert rc == 0, "expected --update-baseline to exit 0"
+
+    assert baseline_path.exists(), "expected baseline file to be written"
+    updated = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert updated["metrics"]["lib_tests"] == 99
+    assert updated["metrics"]["lib_ignored"] == 2
+    assert updated["metrics"]["workspace_tests"] == 198
+    assert updated["metrics"]["workspace_ignored"] == 3
+    assert updated["metrics"]["test_binaries"] == 7
+    assert "captured_at" in updated
+    assert "ratchet" not in updated
+
+
 def test_update_baseline_records_ast_metrics_from_verified_inventory(
     drift_gate, tmp_path, monkeypatch
 ):
-    """``--update-baseline`` on a cargo-verified inventory records BOTH
-    the verified ``metrics`` and the AST-derived ``metrics_ast``
-    snapshot (Issue #3711) so the ``--no-verify`` CI fast path stays
-    like-for-like.
-    """
+    """``--update-baseline`` on a cargo-verified inventory records
+    BOTH the verified ``metrics`` and the AST-derived
+    ``metrics_ast`` snapshot (Issue #3711), so the ``--no-verify``
+    fallback stays like-for-like."""
     inventory = {
         "schema_version": 1,
         "totals": {
@@ -543,18 +527,12 @@ def test_update_baseline_records_ast_metrics_from_verified_inventory(
         },
         "verify": {"matched": True},
     }
-    initial_baseline = {
-        "schema_version": 1,
-        "metrics": {
-            "lib_tests": 4314,
-            "lib_ignored": 9,
-            "workspace_tests": 8683,
-            "workspace_ignored": 121,
-            "test_binaries": 309,
-        },
-    }
     inventory_path, baseline_path = _redirect_paths(
-        drift_gate, tmp_path, monkeypatch, inventory=inventory, baseline=initial_baseline
+        drift_gate,
+        tmp_path,
+        monkeypatch,
+        inventory=inventory,
+        baseline=_baseline(4314, 9, 8683, 121, 309),
     )
     monkeypatch.setattr(sys, "argv", [SCRIPT_NAME, "--update-baseline"])
 
@@ -568,44 +546,25 @@ def test_update_baseline_records_ast_metrics_from_verified_inventory(
     assert updated["metrics_ast"]["lib_tests"] == 4107
     assert updated["metrics_ast"]["lib_ignored"] == 9
     assert updated["metrics_ast"]["test_binaries"] == 309
-    assert updated["ratchet"]["BASELINE_LIB_TESTS"] == drift_gate.BASELINE_LIB_TESTS
-
-    # The AST inventory file must not leak the temp path into assertions
-    # below (unused but kept for symmetry with the other tests).
+    assert "ratchet" not in updated
     assert inventory_path.exists()
 
 
 # ---------------------------------------------------------------------------
-# Test 6: --json output shape
+# Test 8: --json output shape in both modes
 # ---------------------------------------------------------------------------
 
 
-def test_json_output_shape(drift_gate, tmp_path, monkeypatch, capsys):
-    """The JSON mode emits the documented schema with
-    ``drift_violations`` / ``ratchet_failures`` keys.
-    """
-    baseline = {
-        "schema_version": 1,
-        "metrics": {
-            "lib_tests": 100,
-            "lib_ignored": 1,
-            "workspace_tests": 250,
-            "workspace_ignored": 5,
-            "test_binaries": 10,
-        },
-    }
-    inventory = {
-        "schema_version": 1,
-        "totals": {
-            "lib_tests_root": 100,
-            "lib_ignored_root": 1,
-            "workspace_tests": 250,
-            "workspace_ignored": 5,
-            "test_binaries": 10,
-        },
-        "by_crate": {},
-    }
-    _redirect_paths(drift_gate, tmp_path, monkeypatch, inventory=inventory, baseline=baseline)
+def test_json_output_shape_base_relative(drift_gate, tmp_path, monkeypatch, capsys):
+    """Base-relative JSON mode emits ``mode``, ``base_sha``,
+    ``decreases`` and ``would_fail``."""
+    _redirect_paths(
+        drift_gate,
+        tmp_path,
+        monkeypatch,
+        inventory=_inventory(100, 1, 250, 5, 10),
+    )
+    _use_base(drift_gate, monkeypatch, _inventory(100, 1, 250, 5, 10))
     monkeypatch.setattr(sys, "argv", [SCRIPT_NAME, "--no-verify", "--json"])
 
     rc = drift_gate.main()
@@ -613,42 +572,132 @@ def test_json_output_shape(drift_gate, tmp_path, monkeypatch, capsys):
 
     assert rc == 0
     payload = json.loads(out)
-    assert "drift_violations" in payload
-    assert "ratchet_failures" in payload
-    assert "ratchet_baselines" in payload
-    assert payload["ratchet_baselines"]["BASELINE_LIB_TESTS"] == drift_gate.BASELINE_LIB_TESTS
+    assert payload["mode"] == "base-relative"
+    assert payload["base_sha"] == "a" * 40
+    assert payload["base_metrics"]["lib_tests"] == 100
+    assert payload["decreases"] == []
+    assert payload["override"] is None
+    assert payload["would_fail"] is False
+
+
+def test_json_output_shape_fallback(drift_gate, tmp_path, monkeypatch, capsys):
+    """Fallback JSON mode emits ``mode``, ``drift_violations`` and
+    ``would_fail``."""
+    _redirect_paths(
+        drift_gate,
+        tmp_path,
+        monkeypatch,
+        inventory=_inventory(100, 1, 250, 5, 10),
+        baseline=_baseline(100, 1, 250, 5, 10),
+    )
+    monkeypatch.setattr(sys, "argv", [SCRIPT_NAME, "--no-verify", "--json"])
+
+    rc = drift_gate.main()
+    out = capsys.readouterr().out
+
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["mode"] == "baseline-fallback"
+    assert payload["drift_violations"] == []
+    assert payload["baseline_metrics"]["lib_tests"] == 100
     assert payload["would_fail"] is False
 
 
 # ---------------------------------------------------------------------------
-# Test 7: AGENTS.md citation check fires on stale docs (Issue #4180)
+# Test 9: Real git plumbing (base resolution + worktree counting)
 # ---------------------------------------------------------------------------
 
 
-def test_agents_md_citation_check_fires_on_stale_docs(
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"git {' '.join(args)} failed: {proc.stderr}"
+    return proc.stdout
+
+
+@pytest.mark.skipif(
+    not os.environ.get("PATH") or subprocess.run(
+        ["git", "--version"], capture_output=True, check=False
+    ).returncode != 0,
+    reason="git is required for this test",
+)
+def test_real_git_base_resolution_and_worktree_counting(
     drift_gate, tmp_path, monkeypatch, capsys
 ):
-    """Stage 0 (Issue #4180): an AGENTS.md whose figures diverge from the
-    live inventory fails the gate before the drift/ratchet stages run.
+    """End to end against a synthetic two-commit repo: HEAD removes
+    one ``#[test]`` relative to HEAD~1. The real ``_resolve_base_sha``
+    and ``_count_base_tree`` (real ``git worktree add``) must drive
+    the gate to FAIL, and to PASS once ``--allow-decrease`` is given.
 
-    This is the acceptance criterion of Issue #4180 made durable: the
-    claim in AGENTS.md that "the drift gate will fail any PR that does
-    not refresh AGENTS.md to match" is now actually true.
+    Only the generator itself is faked (a ``#[test]`` counter keyed
+    by tree root), because the synthetic repo has no Rust workspace
+    for the real generator to scan.
     """
-    _redirect_paths(drift_gate, tmp_path, monkeypatch)  # default totals 100/1/250/5/10
-    _scrub_argv(monkeypatch)
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "drift-test")
+    (repo / "src" / "lib.rs").write_text(
+        "#[test]\nfn a() {}\n#[test]\nfn b() {}\n#[test]\nfn c() {}\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "three tests")
+    (repo / "src" / "lib.rs").write_text(
+        "#[test]\nfn a() {}\n#[test]\nfn b() {}\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "remove one test")
 
-    # Corrupt one cited figure in the synthetic AGENTS.md.
-    agents_md = tmp_path / "AGENTS.md"
-    text = agents_md.read_text(encoding="utf-8")
-    assert "(100 lib tests" in text
-    agents_md.write_text(text.replace("(100 lib tests", "(999 lib tests"), encoding="utf-8")
+    monkeypatch.setattr(drift_gate, "REPO_ROOT", repo)
+    # The argparse help strings render the default paths relative to
+    # REPO_ROOT, so they must live under the synthetic repo too.
+    monkeypatch.setattr(
+        drift_gate, "DEFAULT_INVENTORY", repo / "tests" / "test_inventory.json"
+    )
+    monkeypatch.setattr(
+        drift_gate,
+        "DEFAULT_BASELINE",
+        repo / "tests" / "reference_data" / "test_inventory_baseline.json",
+    )
+    for var in _GHA_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
 
+    def _counting_regenerate(cargo_target_dir, verify, root=None):
+        tree = root if root is not None else repo
+        count = 0
+        for rs_file in tree.rglob("*.rs"):
+            count += rs_file.read_text(encoding="utf-8").count("#[test]")
+        return _inventory(count, 0, count, 0, 1)
+
+    monkeypatch.setattr(drift_gate, "_regenerate_inventory", _counting_regenerate)
+
+    _scrub_argv(monkeypatch, "--no-verify", "--base-ref", "HEAD~1")
     rc = drift_gate.main()
-    captured = capsys.readouterr()
+    out = capsys.readouterr().out
+    assert rc == 1, f"expected FAIL (3 base vs 2 live), got rc={rc}\noutput:\n{out}"
+    assert "lib_tests: base=3, live=2" in out
 
-    assert rc == 1, f"expected FAIL (stale AGENTS.md citations), got rc={rc}"
-    assert "AGENTS.md" in captured.err
-    assert "cited=999" in captured.err
-    # Stage 0 fires before the drift header is printed.
-    assert "Drift-threshold violations" not in captured.out
+    _scrub_argv(
+        monkeypatch,
+        "--no-verify",
+        "--base-ref",
+        "HEAD~1",
+        "--allow-decrease",
+        "intentional removal",
+    )
+    rc = drift_gate.main()
+    out = capsys.readouterr().out
+    assert rc == 0, f"expected PASS (override), got rc={rc}\noutput:\n{out}"
+    assert "intentional removal" in out
+
+    # The temporary base worktree must have been removed again.
+    worktrees = _git(repo, "worktree", "list", "--porcelain")
+    assert worktrees.count("worktree ") == 1

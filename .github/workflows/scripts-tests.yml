@@ -68,6 +68,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -343,24 +345,27 @@ jobs:
       - name: Enforce ENV_LOCK on env-mutating integration tests (Issue #3453)
         run: python3 scripts/check_env_setvar_serialized.py
 
-      # Issue #3442: test-inventory drift gate. The companion
+      # Issue #3442: test-inventory drift gate (base-relative since
+      # Issue #4910). The companion
       # ``scripts/ci/test_check_test_inventory_drift.py`` covers the
-      # detector / ratchet / ``--update-baseline`` / ``--json``
-      # output-shape contracts against hermetic ``tmp_path``
+      # base-relative comparison / override / ``--update-baseline`` /
+      # ``--json`` output-shape contracts against hermetic ``tmp_path``
       # fixtures; this direct invocation covers the end-to-end
       # against the real repo (same direct-invocation split as
       # #2866 / #3444 / #3475 / #3453 above). The ``--no-verify``
       # flag keeps the gate sub-second by using the AST-regex
-      # inventory; the verified (cargo ``--list`` cross-checked)
-      # counts are a separate ``python3 scripts/
+      # inventory on both trees; the verified (cargo ``--list``
+      # cross-checked) counts are a separate ``python3 scripts/
       # generate_test_inventory.py --verify`` invocation run by
-      # operators locally after a test-adding PR. Drift beyond the
-      # documented threshold (±5% or ±25 tests, whichever is
-      # larger), or growth above the ``BASELINE_LIB_TESTS`` /
-      # ``BASELINE_WORKSPACE_TESTS`` / ``BASELINE_TEST_BINARIES``
-      # ratchets in ``scripts/check_test_inventory_drift.py``,
-      # fails the PR.
+      # operators locally. The gate counts the PR head and its
+      # merge-base live and fails only when the lib or workspace
+      # test count DECREASES without an override: a
+      # ``Test-count override:`` line in the PR body (read via the
+      # GitHub API with the token below) or, locally,
+      # ``--allow-decrease "<reason>"``.
       - name: Enforce test-inventory drift gate (Issue #3442)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/check_test_inventory_drift.py --no-verify
 
   # Issue #4176: fluxion-core dependency-budget gate as a named,
