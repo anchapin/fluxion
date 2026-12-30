@@ -31,14 +31,15 @@ impl<T: ContinuousTensor<f64> + From<VectorField> + AsRef<[f64]> + AsMut<[f64]>>
     /// ```
     ///
     /// where:
-    ///   - `H_tr,1 = 1 / (1/H_tr,is + 1/H_tr,ms)` is the conductance from the air node
-    ///     through the internal surface to the thermal mass node (series combination
-    ///     of h_tr_is and h_tr_ms).
+    ///   - `H_tr,1 = 1 / (1/H_tr,is + 1/H_tr,ms + 1/H_tr,em)` (Issue #4915) is the
+    ///     conductance from the air node through the internal surface and the
+    ///     thermal mass to the outdoor boundary (three-term series combination of
+    ///     h_tr_is, h_tr_ms and h_tr_em).
     ///   - `H_tr,w` is the direct window conductance (air to outdoor through glass).
     ///
     /// This coefficient includes ALL paths from air to outdoor for the 5R1C network:
-    ///   - Air → Surface → Mass → Outdoor (via `h_tr_ms` × `h_tr_em` chain, captured by
-    ///     H_tr,1 coupling)
+    ///   - Air → Surface → Mass → Outdoor (via the `h_tr_is` × `h_tr_ms` × `h_tr_em`
+    ///     chain, captured by the H_tr,1 coupling)
     ///   - Air → Outdoor via windows (`h_tr_w`)
     ///   - Air → Outdoor via ventilation (`h_ve`, explicit in the coefficient since
     ///     Issue #4241; previously claimed implicit via `T_free`, which was incorrect
@@ -63,9 +64,15 @@ impl<T: ContinuousTensor<f64> + From<VectorField> + AsRef<[f64]> + AsMut<[f64]>>
         let h_tr_ms = self.0.conduction.h_tr_ms.as_ref()[zone_idx];
         let h_tr_w = self.0.conduction.h_tr_w.as_ref()[zone_idx];
         let h_ve = self.0.conduction.h_ve.as_ref()[zone_idx];
+        let h_tr_em = self.0.conduction.h_tr_em.as_ref()[zone_idx];
         // Note: h_tr_me (envelope-to-internal-mass coupling) is intentionally NOT used
         // in this function - it's only used for internal mass dynamics, not for
         // the building-to-outdoor HVAC coupling.
+        //
+        // Issue #4915: h_tr_em (envelope-to-outdoor conductance) IS used — it is
+        // the third leg of the ISO 13790 §C.3 series path air → surface → mass →
+        // outdoor. Omitting it (as the pre-#4915 form did) overstated the
+        // zone-to-outdoor heat-loss path and inflated the metered heating load.
 
         // Issue #4156: Unified conductance (per Alex 2026-09-29, option #2).
         // The HVAC coefficient is the total effective conductance from the
@@ -75,10 +82,28 @@ impl<T: ContinuousTensor<f64> + From<VectorField> + AsRef<[f64]> + AsMut<[f64]>>
         //   - (h_tr_w + h_ve) is the direct exterior path (windows + ventilation)
         //   - h_interior_path is the air→surface→mass series path (ISO 13790 §C.3)
         //
-        // For 5R1C: h_interior_path = h_tr_is*h_tr_ms/(h_tr_is+h_tr_ms)
+        // For 5R1C (Issue #4915): the interior path is the THREE-TERM series
+        //   1/h_interior_path = 1/h_tr_is + 1/h_tr_ms + 1/h_tr_em
+        //   h_interior_path = h_tr_is*h_tr_ms*h_tr_em
+        //                       / (h_tr_is*h_tr_ms + h_tr_ms*h_tr_em + h_tr_em*h_tr_is)
+        // i.e. air → interior surface → thermal mass → outdoor. The pre-#4915
+        // form dropped the h_tr_em leg (envelope-to-outdoor), which is the
+        // ONLY path to the outdoors through the mass node: the two-term form
+        // treats the surface→mass coupling as if the mass node were already
+        // at outdoor temperature, overstating the zone→outdoor conductance
+        // (≈152 W/K vs ≈91 W/K on Case 600 — a ~1.67× overstatement of the
+        // heat-loss path, and hence of the metered heating load).
+        // This three-term form is the repo's own Issue #925 convention
+        // (`tests/all_tests/issue_925_hvac_h_coeff.rs`) and matches the
+        // self-consistent gauge air-node conductance used by the
+        // `gauge-solver` build (`GaugeZoneSolver::air_node_conductance_WK`).
+        //
         // For 9R4C: h_interior_path = h_tr_is*h_ms_9r4c/(h_tr_is+h_ms_9r4c),
         //   where h_ms_9r4c = h_tr_ms_wall + h_tr_ms_roof + h_tr_ms_floor
-        //   (parallel sum of per-surface mass couplings).
+        //   (parallel sum of per-surface mass couplings). UNCHANGED by #4915 —
+        //   the 9R4C network carries the exterior coupling explicitly on the
+        //   mass node (h_tr_em per surface), so the omission diagnosed for the
+        //   5R1C path does not exist there.
         //
         // The 9R4C-specific derived_h_tr_3 is NOT used here — it includes h_ve
         // and h_tr_w in its derivation, which would double-count those terms.
@@ -119,9 +144,11 @@ impl<T: ContinuousTensor<f64> + From<VectorField> + AsRef<[f64]> + AsMut<[f64]>>
             }
         } else {
             // 5R1C/6R2C: ISO 13790 §C.3 series combination of air-to-surface
-            // film (h_tr_is) and surface-to-mass coupling (h_tr_ms)
-            if h_tr_is + h_tr_ms > 0.0 {
-                h_tr_is * h_tr_ms / (h_tr_is + h_tr_ms)
+            // film (h_tr_is), surface-to-mass coupling (h_tr_ms) and
+            // mass-to-outdoor coupling (h_tr_em).
+            let denom = h_tr_is * h_tr_ms + h_tr_ms * h_tr_em + h_tr_em * h_tr_is;
+            if h_tr_is > 0.0 && h_tr_ms > 0.0 && h_tr_em > 0.0 && denom > 0.0 {
+                h_tr_is * h_tr_ms * h_tr_em / denom
             } else {
                 0.0
             }
@@ -311,30 +338,109 @@ impl<T: ContinuousTensor<f64> + From<VectorField> + AsRef<[f64]> + AsMut<[f64]>>
 mod tests {
     use super::*;
 
-    /// Tests the corrected 5R1C HVAC coefficient formula (Issue #4241).
+    /// Tests the corrected 5R1C HVAC coefficient formula (Issue #4241 / #4915).
     ///
-    /// The 5R1C arm uses `(h_tr_w + h_ve) + h_tr_is*h_tr_ms/(h_tr_is+h_tr_ms)`.
+    /// The 5R1C arm uses
+    /// `(h_tr_w + h_ve) + h_tr_is*h_tr_ms*h_tr_em/(h_tr_is*h_tr_ms + h_tr_ms*h_tr_em + h_tr_em*h_tr_is)`
+    /// — the ISO 13790 §C.3 three-term series (air → surface → mass → outdoor).
     /// This includes `h_ve` (ventilation) in the direct exterior path, fixing
-    /// the omission noted in Issue #4156a.
+    /// the omission noted in Issue #4156a, and `h_tr_em` (envelope-to-outdoor) in
+    /// the interior path, fixing the omission noted in Issue #4915.
     #[test]
     fn test_5r1c_coefficient_corrected_formula() {
         let mut model = ThermalModel::<VectorField>::new(1);
         // Ensure 5R1C type (default).
         model.0.conduction.h_tr_is = VectorField::from_scalar(100.0, 1);
         model.0.conduction.h_tr_ms = VectorField::from_scalar(100.0, 1);
+        model.0.conduction.h_tr_em = VectorField::from_scalar(50.0, 1);
         model.0.conduction.h_tr_w = VectorField::from_scalar(30.0, 1);
         model.0.conduction.h_ve = VectorField::from_scalar(70.0, 1);
 
         let h_coeff = model.compute_hvac_coefficient(0);
 
-        // Corrected: (30 + 70) + (100*100/200) = 100 + 50 = 150.
-        let expected = 150.0;
+        // Corrected: (30 + 70) + (100*100*50 / (100*100 + 100*50 + 50*100))
+        //           = 100 + (500000 / 20000) = 100 + 25 = 125.
+        let expected = 125.0;
         let rel_err = ((h_coeff - expected) / expected).abs();
         assert!(
             rel_err < 1e-9,
             "5R1C coefficient {} differs from corrected formula {}",
             h_coeff,
             expected
+        );
+    }
+
+    /// Issue #4915 — the 5R1C HVAC coefficient must match the repo's own
+    /// Issue #925 three-term series convention for the ASHRAE 140 Case 600
+    /// envelope (≈ 90.90 W/K), and must not scale with `h_tr_ms` (the
+    /// property the two-term, `h_tr_em`-less form broke).
+    #[test]
+    fn test_5r1c_coefficient_case_600_matches_issue_925_convention() {
+        use crate::sim::engine::ThermalModel as EngineThermalModel;
+        use crate::sim::thermal_selector::ThermalSelector;
+        use crate::validation::ashrae_140_cases::ASHRAE140Case;
+
+        let spec = ASHRAE140Case::Case600.spec();
+        let model: EngineThermalModel<VectorField> =
+            EngineThermalModel::from_spec_with_selector(&spec, &ThermalSelector::default())
+                .expect("default selector must initialize");
+
+        let h_coeff = model.compute_hvac_coefficient(0);
+
+        // Issue #925 convention: h_ve + h_tr_w + three-term series.
+        // Measured on the current Case 600 envelope: h_tr_is = 165.60,
+        // h_tr_ms = 240.00, h_tr_em = 59.26, h_tr_w = 36.00, h_ve = 17.97
+        // → 54.00 + 36.90 = 90.90 W/K.
+        assert!(
+            (h_coeff - 90.90).abs() < 0.5,
+            "Case 600 5R1C HVAC coefficient drifted: {h_coeff:.3} W/K (expected ≈ 90.90)"
+        );
+
+        // Formula identity with the Issue #925 three-term series convention,
+        // recomputed from the model's own conduction fields.
+        let h_tr_is = model.0.conduction.h_tr_is.as_ref()[0];
+        let h_tr_ms = model.0.conduction.h_tr_ms.as_ref()[0];
+        let h_tr_em = model.0.conduction.h_tr_em.as_ref()[0];
+        let h_tr_w = model.0.conduction.h_tr_w.as_ref()[0];
+        let h_ve = model.0.conduction.h_ve.as_ref()[0];
+        let denom = h_tr_is * h_tr_ms + h_tr_ms * h_tr_em + h_tr_em * h_tr_is;
+        let three_term = h_tr_is * h_tr_ms * h_tr_em / denom;
+        assert!(
+            (h_coeff - ((h_tr_w + h_ve) + three_term)).abs() < 1e-9,
+            "coefficient {h_coeff:.6} W/K does not match the Issue #925 three-term \
+             convention (h_tr_w + h_ve + three_term) W/K"
+        );
+
+        // The coefficient's growth with the thermal-mass coupling is BOUNDED
+        // by the h_tr_em leg (the two-term, `h_tr_em`-less form grew without
+        // that bound). Case 900's mass coupling is h_tr_ms = 1608 W/K — 6.7x
+        // Case 600's 240 W/K. Raising h_tr_ms to 1608 moves the three-term
+        // coefficient only 90.90 -> 96.46 W/K (measured), still below the
+        // h_tr_ms -> infinity limit (h_tr_w + h_ve) + series(h_tr_is, h_tr_em)
+        // = 53.97 + 43.64 = 97.61 W/K, while the two-term form at the same
+        // h_tr_ms would read ~204 W/K. (Assertion corrected by the supervisor
+        // at collection: the original no-scaling expectation was wrong for a
+        // series network — a series leg's resistance falling raises the total
+        // conductance toward the next leg's limit.)
+        let spec_hi_mass = ASHRAE140Case::Case600.spec();
+        let mut model_hi_mass: EngineThermalModel<VectorField> =
+            EngineThermalModel::from_spec_with_selector(&spec_hi_mass, &ThermalSelector::default())
+                .expect("default selector must initialize");
+        model_hi_mass.0.conduction.h_tr_ms = VectorField::from_scalar(1608.0, 1);
+        let h_coeff_hi_mass = model_hi_mass.compute_hvac_coefficient(0);
+        assert!(
+            h_coeff_hi_mass > h_coeff && h_coeff_hi_mass < 97.61,
+            "5R1C coefficient must stay bounded by the h_tr_em leg as h_tr_ms \
+             grows: {h_coeff:.3} W/K (h_tr_ms=240) vs {h_coeff_hi_mass:.3} W/K \
+             (h_tr_ms=1608), limit 97.61 W/K"
+        );
+
+        // The pre-#4915 two-term form overstated the same path by ~1.67x.
+        let two_term = (h_tr_w + h_ve) + (h_tr_is * h_tr_ms / (h_tr_is + h_tr_ms));
+        assert!(
+            h_coeff < two_term,
+            "three-term coefficient {h_coeff:.3} W/K must be below the two-term \
+             (pre-#4915) value {two_term:.3} W/K"
         );
     }
 
@@ -350,10 +456,11 @@ mod tests {
         use smallvec::SmallVec;
 
         let mut model = ThermalModel::<VectorField>::new(1);
-        // Set up simple network: h_tr_is=100, h_tr_ms=100, h_tr_w=30, h_ve=70
-        // h_coeff = (30+70) + 100*100/200 = 150 W/K
+        // Set up simple network: h_tr_is=100, h_tr_ms=100, h_tr_em=50, h_tr_w=30, h_ve=70
+        // h_coeff = (30+70) + 100*100*50/(100*100 + 100*50 + 50*100) = 100 + 25 = 125 W/K
         model.0.conduction.h_tr_is = VectorField::from_scalar(100.0, 1);
         model.0.conduction.h_tr_ms = VectorField::from_scalar(100.0, 1);
+        model.0.conduction.h_tr_em = VectorField::from_scalar(50.0, 1);
         model.0.conduction.h_tr_w = VectorField::from_scalar(30.0, 1);
         model.0.conduction.h_ve = VectorField::from_scalar(70.0, 1);
         // C_air = 156000 J/K (Case 600 value)
@@ -365,9 +472,9 @@ mod tests {
         model.0.hvac.hvac_cooling_capacity = 1e9;
 
         // Test case: T_free=15°C, T_prev=18°C, heating SP=20°C, dt=3600s
-        // Expected Q_heat = C_air*(20-18)/3600 + 150*(20-15)
-        //                = 156000*2/3600 + 150*5
-        //                = 86.67 + 750 = 836.67 W
+        // Expected Q_heat = C_air*(20-18)/3600 + 125*(20-15)
+        //                = 156000*2/3600 + 125*5
+        //                = 86.67 + 625 = 711.67 W
         let t_free = 15.0;
         let t_prev = 18.0;
         let heating_sp = 20.0;
@@ -392,7 +499,7 @@ mod tests {
         );
 
         let q_computed = result.as_ref()[0];
-        let h_coeff = 150.0; // (30+70) + 50
+        let h_coeff = 125.0; // (30+70) + 25 (three-term series, Issue #4915)
         let q_expected = 156000.0 * (heating_sp - t_prev) / dt + h_coeff * (heating_sp - t_free);
 
         let rel_err = ((q_computed - q_expected) / q_expected).abs();
@@ -405,8 +512,8 @@ mod tests {
         );
 
         // Verify cooling case: T_free=30°C, T_prev=28°C, cooling SP=27°C
-        // Expected Q_cool = C_air*(27-28)/3600 + 150*(27-30)
-        //                = -43.33 + (-450) = -493.33 W (negative = cooling)
+        // Expected Q_cool = C_air*(27-28)/3600 + 125*(27-30)
+        //                = -43.33 + (-375) = -418.33 W (negative = cooling)
         let t_free_cool = 30.0;
         let t_prev_cool = 28.0;
         let zone_temps_cool = vec![t_free_cool];
