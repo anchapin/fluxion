@@ -376,21 +376,29 @@ mod tests {
     /// property the two-term, `h_tr_em`-less form broke).
     #[test]
     fn test_5r1c_coefficient_case_600_matches_issue_925_convention() {
-        use crate::sim::engine::ThermalModel as EngineThermalModel;
-        use crate::sim::thermal_selector::ThermalSelector;
-        use crate::validation::ashrae_140_cases::ASHRAE140Case;
-
-        let spec = ASHRAE140Case::Case600.spec();
-        let model: EngineThermalModel<VectorField> =
-            EngineThermalModel::from_spec_with_selector(&spec, &ThermalSelector::default())
-                .expect("default selector must initialize");
+        // The Case 600 envelope's measured conduction fields (W/K) are
+        // set directly on a bare model instead of building the model from
+        // an ASHRAE140Case spec: this test lives under src/sim/, and a
+        // `crate::validation::*` reference here would add a sim->validation
+        // edge above the documented cycle baseline
+        // (scripts/check_ashrae_cases_cycle.py, issues #1441 + #2495).
+        let case600_model = |h_tr_ms: f64| {
+            let mut m = ThermalModel::<VectorField>::new(1);
+            m.0.conduction.h_tr_is = VectorField::from_scalar(165.60, 1);
+            m.0.conduction.h_tr_ms = VectorField::from_scalar(h_tr_ms, 1);
+            m.0.conduction.h_tr_em = VectorField::from_scalar(59.26, 1);
+            m.0.conduction.h_tr_w = VectorField::from_scalar(36.00, 1);
+            m.0.conduction.h_ve = VectorField::from_scalar(17.97, 1);
+            m
+        };
+        let model = case600_model(240.00);
 
         let h_coeff = model.compute_hvac_coefficient(0);
 
         // Issue #925 convention: h_ve + h_tr_w + three-term series.
         // Measured on the current Case 600 envelope: h_tr_is = 165.60,
         // h_tr_ms = 240.00, h_tr_em = 59.26, h_tr_w = 36.00, h_ve = 17.97
-        // → 54.00 + 36.90 = 90.90 W/K.
+        // → 53.97 + 36.92 ≈ 90.90 W/K.
         assert!(
             (h_coeff - 90.90).abs() < 0.5,
             "Case 600 5R1C HVAC coefficient drifted: {h_coeff:.3} W/K (expected ≈ 90.90)"
@@ -422,11 +430,7 @@ mod tests {
         // at collection: the original no-scaling expectation was wrong for a
         // series network — a series leg's resistance falling raises the total
         // conductance toward the next leg's limit.)
-        let spec_hi_mass = ASHRAE140Case::Case600.spec();
-        let mut model_hi_mass: EngineThermalModel<VectorField> =
-            EngineThermalModel::from_spec_with_selector(&spec_hi_mass, &ThermalSelector::default())
-                .expect("default selector must initialize");
-        model_hi_mass.0.conduction.h_tr_ms = VectorField::from_scalar(1608.0, 1);
+        let model_hi_mass = case600_model(1608.0);
         let h_coeff_hi_mass = model_hi_mass.compute_hvac_coefficient(0);
         assert!(
             h_coeff_hi_mass > h_coeff && h_coeff_hi_mass < 97.61,

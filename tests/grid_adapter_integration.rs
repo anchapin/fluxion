@@ -291,14 +291,27 @@ fn test_electrical_results_match_recorded_baseline() {
     // 36.59605677268299928 -> 36.90089020695563704, peak
     // 1.29411537792255760 -> 1.30254369998193242. PV/battery/SoC
     // unchanged. Nothing tuned (FLUXION_PRINT_GRID_BASELINE=1).
-    const EXPECTED_THERMAL_KWH: f64 = 149.00055716995336752;
-    const EXPECTED_ELECTRICAL_LOAD_KWH: f64 = 49.66685238998446295;
+    // Re-recorded 2026-12-30 (issue #4915, PR #4925): the 5R1C HVAC
+    // coefficient gains the h_tr_em leg of the ISO 13790 section C.3
+    // three-term series (Issue #925 convention; adopted by Alex
+    // 2026-12-30): thermal 149.00055716995336752 ->
+    // 89.12859366541043471 kWh (-40.2%), electrical load
+    // 49.66685238998446295 -> 29.70953122180347705 kWh, grid import
+    // 36.90089020695563704 -> 17.06969936291979906 kWh, peak net demand
+    // 1.30254369998193242 -> 0.77915069830719230 kW (via
+    // FLUXION_PRINT_GRID_BASELINE=1). With the load lower, surplus PV now
+    // cycles the battery (charge 0.0 -> 1.03035777711192811, discharge
+    // 4.0 -> 5.03035777711192811) and exports 0.05422935669010149 kWh;
+    // PV and final SoC unchanged. Genuine physics change, not a tuned
+    // constant.
+    const EXPECTED_THERMAL_KWH: f64 = 89.12859366541043471;
+    const EXPECTED_ELECTRICAL_LOAD_KWH: f64 = 29.70953122180347705;
     const EXPECTED_PV_KWH: f64 = 8.92391297937676597;
-    const EXPECTED_BATTERY_CHARGE_KWH: f64 = 0.0;
-    const EXPECTED_BATTERY_DISCHARGE_KWH: f64 = 4.0;
-    const EXPECTED_GRID_IMPORT_KWH: f64 = 36.90089020695563704;
-    const EXPECTED_GRID_EXPORT_KWH: f64 = 0.0;
-    const EXPECTED_PEAK_NET_DEMAND_KW: f64 = 1.30254369998193242;
+    const EXPECTED_BATTERY_CHARGE_KWH: f64 = 1.03035777711192811;
+    const EXPECTED_BATTERY_DISCHARGE_KWH: f64 = 5.03035777711192811;
+    const EXPECTED_GRID_IMPORT_KWH: f64 = 17.06969936291979906;
+    const EXPECTED_GRID_EXPORT_KWH: f64 = 0.05422935669010149;
+    const EXPECTED_PEAK_NET_DEMAND_KW: f64 = 0.77915069830719230;
     const EXPECTED_FINAL_SOC_FRACTION: f64 = 0.1;
 
     let tol = 1e-9;

@@ -1156,10 +1156,18 @@ mod tests {
     /// deterministic solve, default profile). Nothing tuned; the falsy
     /// FLX_R94_T5138_GAINS_C3 token restores the r93-composed route
     /// bit-identically.
+    /// Re-recorded 2026-12-30 (issue #4915, PR #4925): the 5R1C HVAC
+    /// coefficient gains the h_tr_em leg of the ISO 13790 §C.3 three-term
+    /// series (the repo's Issue #925 convention; adopted by Alex
+    /// 2026-12-30), cutting the Case 600 coefficient 151.9 -> 90.9 W/K,
+    /// so this default-physics solve's EUI moved 0.5818220879638392 ->
+    /// 0.34803215134652454 (-40.2 %). Recorded, not tuned. The gauge-build
+    /// pin below is unchanged: the gauge route does not consume this
+    /// coefficient (verified bit-identical before/after in PR #4925).
     /// Default-build pin (5R1C/9R4C dispatcher): measured, never tuned —
     /// see the round-by-round provenance notes above.
     #[cfg(not(feature = "gauge-solver"))]
-    const PRE_CHANGE_FLAG_OFF_EUI: f64 = 0.5818220879638392;
+    const PRE_CHANGE_FLAG_OFF_EUI: f64 = 0.34803215134652454;
     /// Gauge-build pin (`--features gauge-solver`): the same flag-OFF solve
     /// dispatches through the ISO 13790 gauge solver — a different thermal
     /// network (no thermal-mass dynamics), so the measured constant differs
