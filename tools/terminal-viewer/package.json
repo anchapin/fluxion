@@ -1,0 +1,21 @@
+{
+  "name": "fluxion-terminal-viewer",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Phase 0 spike (issue #4894): interactive terminal viewer for Fluxion SimulationOutput JSON, built on @zenbu-labs/pixel.",
+  "scripts": {
+    "build": "esbuild src/main.tsx --bundle --platform=node --format=cjs --external:electron --external:@zenbu-labs/pixel --outfile=build/main.cjs",
+    "start": "npm run build && pixel build/main.cjs",
+    "bench": "tsx src/bench.ts",
+    "test": "tsx src/selftest.ts"
+  },
+  "dependencies": {
+    "@zenbu-labs/pixel": "0.4.31",
+    "react": "^19.2.9",
+    "tsx": "^4.23.16"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}
